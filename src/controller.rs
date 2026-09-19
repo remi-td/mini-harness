@@ -123,11 +123,11 @@ where
                             session,
                             &mut store,
                             EventKind::ModelDecision,
-                            serde_json::to_value(dec).unwrap(),
+                            serde_json::to_value(dec).expect("Decision is always serializable"),
                         );
                         session.turns.push(Turn {
                             step,
-                            decision: Decision::Final { text: text.clone() },
+                            decision: dec.clone(),
                             observation: None,
                         });
                         session.status = RunStatus::Completed;
@@ -176,7 +176,7 @@ where
                     session,
                     &mut store,
                     EventKind::ModelDecision,
-                    serde_json::to_value(dec).unwrap(),
+                    serde_json::to_value(dec).expect("Decision is always serializable"),
                 );
 
                 let tool_start = std::time::Instant::now();
@@ -192,7 +192,11 @@ where
                 if verbose {
                     let first_line = observation.lines().next().unwrap_or("");
                     let preview = if first_line.len() > 80 {
-                        format!("{}...", &first_line[..80])
+                        let mut boundary = 80;
+                        while boundary > 0 && !first_line.is_char_boundary(boundary) {
+                            boundary -= 1;
+                        }
+                        format!("{}...", &first_line[..boundary])
                     } else {
                         first_line.to_string()
                     };
@@ -212,11 +216,7 @@ where
 
                 session.turns.push(Turn {
                     step,
-                    decision: Decision::ToolCall {
-                        call_id: call_id.clone(),
-                        name: name.clone(),
-                        arguments: arguments.clone(),
-                    },
+                    decision: dec.clone(),
                     observation: Some(observation),
                 });
             }

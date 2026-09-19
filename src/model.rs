@@ -70,8 +70,9 @@ pub fn load_env() {
             if let Some((key, value)) = trimmed.split_once('=') {
                 let key = key.trim();
                 let mut val = value.trim();
-                if (val.starts_with('"') && val.ends_with('"'))
-                    || (val.starts_with('\'') && val.ends_with('\''))
+                if val.len() >= 2
+                    && ((val.starts_with('"') && val.ends_with('"'))
+                        || (val.starts_with('\'') && val.ends_with('\'')))
                 {
                     val = &val[1..val.len() - 1];
                 }

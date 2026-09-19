@@ -45,6 +45,7 @@
 
 use crate::tools::ToolSpec;
 use crate::types::{Decision, Session};
+use std::fmt::Write;
 
 /// Configuration governing prompt synthesis and history compaction.
 #[derive(Debug, Clone)]
@@ -72,7 +73,7 @@ impl Default for ContextConfig {
 /// 4. **Compacted progress summary**: Number of earlier steps compacted out of prompt.
 /// 5. **Recent bounded observations**: Sliding window of the last $K$ turns containing raw tool output.
 pub fn build_context(session: &Session, tools: &[ToolSpec], config: &ContextConfig) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(2048);
 
     // ─────────────────────────────────────────────────────────────────────────
     // Layer 1: System Rules & Tool Catalog (Highest Authority / Immutable)
@@ -85,10 +86,11 @@ pub fn build_context(session: &Session, tools: &[ToolSpec], config: &ContextConf
 
     out.push_str("### AVAILABLE TOOLS\n");
     for tool in tools {
-        out.push_str(&format!(
-            "- {}: {}\n  Schema: {}\n",
+        let _ = writeln!(
+            out,
+            "- {}: {}\n  Schema: {}",
             tool.name, tool.description, tool.input_schema
-        ));
+        );
     }
     out.push('\n');
 
@@ -96,14 +98,15 @@ pub fn build_context(session: &Session, tools: &[ToolSpec], config: &ContextConf
     // Layer 2: Task & Budget Invariants (Harness-Controlled State)
     // ─────────────────────────────────────────────────────────────────────────
     out.push_str("### CURRENT TASK & BUDGET\n");
-    out.push_str(&format!("Task: {}\n", session.task));
-    out.push_str(&format!(
-        "Turn: {} / {} (Failures: {} / {})\n\n",
+    let _ = writeln!(out, "Task: {}", session.task);
+    let _ = writeln!(
+        out,
+        "Turn: {} / {} (Failures: {} / {})\n",
         session.budget.current_step,
         session.budget.max_steps,
         session.budget.failure_count,
         session.budget.max_tool_failures
-    ));
+    );
 
     // ─────────────────────────────────────────────────────────────────────────
     // Layer 3: Active Plan State (Checklist Architecture)
@@ -122,13 +125,14 @@ pub fn build_context(session: &Session, tools: &[ToolSpec], config: &ContextConf
     if total_turns == 0 {
         out.push_str("No steps taken yet.\n\n");
     } else {
-        out.push_str(&format!("Total steps executed so far: {total_turns}.\n"));
+        let _ = writeln!(out, "Total steps executed so far: {total_turns}.");
         // Summarize older steps pruned from the sliding window
         if total_turns > config.max_recent_turns {
             let older_count = total_turns - config.max_recent_turns;
-            out.push_str(&format!(
-                "[Earlier context compacted: {older_count} initial turns summarized in event log]\n"
-            ));
+            let _ = writeln!(
+                out,
+                "[Earlier context compacted: {older_count} initial turns summarized in event log]"
+            );
         }
         out.push('\n');
     }
@@ -144,16 +148,16 @@ pub fn build_context(session: &Session, tools: &[ToolSpec], config: &ContextConf
         out.push_str("None.\n");
     } else {
         for turn in recent_turns {
-            out.push_str(&format!("- Step {}:\n", turn.step));
+            let _ = writeln!(out, "- Step {}:", turn.step);
             match &turn.decision {
                 Decision::ToolCall { name, arguments, .. } => {
-                    out.push_str(&format!("  Action: {name}({arguments})\n"));
+                    let _ = writeln!(out, "  Action: {name}({arguments})");
                     if let Some(obs) = &turn.observation {
-                        out.push_str(&format!("  Observation: {obs}\n"));
+                        let _ = writeln!(out, "  Observation: {obs}");
                     }
                 }
                 Decision::Final { text } => {
-                    out.push_str(&format!("  Proposed Final: {text}\n"));
+                    let _ = writeln!(out, "  Proposed Final: {text}");
                 }
             }
         }

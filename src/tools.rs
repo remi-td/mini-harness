@@ -367,10 +367,17 @@ impl ToolRegistry {
         // Gate 3: Schema and argument type validation
         self.validate_args(spec, args)?;
 
+        // Helper for safe parameter extraction without panicking
+        let str_arg = |key: &str| -> Result<&str, ToolError> {
+            args[key].as_str().ok_or_else(|| {
+                ToolError::InvalidArguments(format!("Argument '{key}' must be a string"))
+            })
+        };
+
         // Gate 4: Execution dispatch
         match name {
             "read_file" => {
-                let path = args["path"].as_str().unwrap();
+                let path = str_arg("path")?;
                 let start = args.get("start_line").and_then(|v| v.as_u64()).map(|v| v as usize);
                 let end = args.get("end_line").and_then(|v| v.as_u64()).map(|v| v as usize);
 
@@ -379,8 +386,8 @@ impl ToolRegistry {
                     .map_err(|e| ToolError::ExecutionFailed(e.to_string()))
             }
             "write_file" => {
-                let path = args["path"].as_str().unwrap();
-                let content = args["content"].as_str().unwrap();
+                let path = str_arg("path")?;
+                let content = str_arg("content")?;
 
                 computer
                     .write_file(path, content)
@@ -389,7 +396,7 @@ impl ToolRegistry {
                 Ok(format!("Successfully wrote {} bytes to '{path}'", content.len()))
             }
             "search_text" => {
-                let query = args["query"].as_str().unwrap();
+                let query = str_arg("query")?;
                 let subpath = args.get("path").and_then(|v| v.as_str());
 
                 computer
@@ -408,18 +415,19 @@ impl ToolRegistry {
                 ))
             }
             "edit_file" => {
-                let path = args["path"].as_str().unwrap();
-                let target = args["target"].as_str().unwrap();
-                let replacement = args["replacement"].as_str().unwrap();
+                let path = str_arg("path")?;
+                let target = str_arg("target")?;
+                let replacement = str_arg("replacement")?;
 
                 computer
                     .edit_file(path, target, replacement)
                     .map_err(|e| ToolError::ExecutionFailed(e.to_string()))
             }
             "update_plan" => {
-                let items = args["items"]
-                    .as_array()
-                    .unwrap()
+                let items_arr = args["items"].as_array().ok_or_else(|| {
+                    ToolError::InvalidArguments("'items' must be a JSON array".to_string())
+                })?;
+                let items = items_arr
                     .iter()
                     .map(|it| {
                         let status = match it.get("status").and_then(|v| v.as_str()).unwrap_or("pending") {
@@ -446,7 +454,7 @@ impl ToolRegistry {
                 Ok(format!("Plan updated:\n{summary}"))
             }
             "launch_harness" => {
-                let subtask = args["subtask"].as_str().unwrap();
+                let subtask = str_arg("subtask")?;
                 let max_steps = args.get("max_steps").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
 
                 Ok(format!(

@@ -66,7 +66,7 @@ pub enum RunStatus {
 ///
 /// Without explicit budgets, autonomous loops can spin forever if a model gets stuck
 /// repeating a failed action or encounters an unresolvable bug.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Budget {
     /// Maximum allowed loop turns (`step <= max_steps`).
     pub max_steps: usize,
@@ -173,9 +173,10 @@ pub struct Event {
 /// Large language models frequently hallucinate that a problem is fixed (*"I have updated
 /// the port to 8080 and everything is working!"*). Acceptance criteria allow the harness
 /// to act as an objective referee, verifying environmental reality before accepting `Final`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AcceptanceCriteria {
     /// No automated verification required; accept the model's `Final` text directly.
+    #[default]
     None,
     /// Task is only complete if the specified file contains the expected substring.
     FileContains {
@@ -231,7 +232,7 @@ impl Session {
             events: vec![initial_event],
             turns: Vec::new(),
             plan: None,
-            acceptance_criteria: AcceptanceCriteria::None,
+            acceptance_criteria: AcceptanceCriteria::default(),
         }
     }
 

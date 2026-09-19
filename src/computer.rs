@@ -175,16 +175,11 @@ impl LocalComputer {
     pub fn safe_resolve(&self, relative: &str) -> Result<PathBuf, ComputerError> {
         let path = Path::new(relative);
 
-        // Reject absolute paths that don't belong to root
-        if path.is_absolute() && !path.starts_with(&self.root) {
+        // Reject absolute paths that don't belong to root, or paths containing ParentDir (..)
+        if (path.is_absolute() && !path.starts_with(&self.root))
+            || path.components().any(|c| c == Component::ParentDir)
+        {
             return Err(ComputerError::PathEscape(relative.to_string()));
-        }
-
-        // Check for parent directory components (..) to block relative traversal
-        for component in path.components() {
-            if component == Component::ParentDir {
-                return Err(ComputerError::PathEscape(relative.to_string()));
-            }
         }
 
         let full_path = if path.is_absolute() {
@@ -203,8 +198,9 @@ impl LocalComputer {
             }
             Ok(canonical)
         } else {
-            // For new files that don't exist yet, verify the parent directory
-            if let Some(parent) = full_path.parent() {
+            // For new files that don't exist yet, verify closest existing ancestor directory
+            let mut ancestor = full_path.as_path();
+            while let Some(parent) = ancestor.parent() {
                 if parent.exists() {
                     let canonical_parent = parent
                         .canonicalize()
@@ -212,7 +208,9 @@ impl LocalComputer {
                     if !canonical_parent.starts_with(&self.root) {
                         return Err(ComputerError::PathEscape(relative.to_string()));
                     }
+                    break;
                 }
+                ancestor = parent;
             }
             Ok(full_path)
         }
@@ -221,33 +219,38 @@ impl LocalComputer {
     /// Bound string to max lines and max bytes to prevent context window blowout.
     ///
     /// Respects UTF-8 character boundaries when truncating byte slices so we never
-    /// produce invalid or corrupted multi-byte characters.
+    /// produce invalid or corrupted multi-byte characters. Operates with zero heap
+    /// vector allocations.
     fn bound_output(&self, text: &str) -> (String, bool) {
-        let mut truncated = false;
-        let lines: Vec<&str> = text.lines().collect();
+        let mut line_truncated = false;
+        let mut end_line_byte = text.len();
 
-        // 1. Enforce line limit
-        let bounded_lines = if lines.len() > self.max_output_lines {
-            truncated = true;
-            &lines[..self.max_output_lines]
-        } else {
-            &lines[..]
-        };
+        let mut newline_count = 0;
+        for (byte_pos, ch) in text.char_indices() {
+            if ch == '\n' {
+                newline_count += 1;
+                if newline_count == self.max_output_lines {
+                    end_line_byte = byte_pos;
+                    if byte_pos + 1 < text.len() {
+                        line_truncated = true;
+                    }
+                    break;
+                }
+            }
+        }
 
-        let joined = bounded_lines.join("\n");
+        let slice = &text[..end_line_byte];
 
-        // 2. Enforce byte limit on the joined result
-        if joined.len() > self.max_output_bytes {
+        if slice.len() > self.max_output_bytes {
             let mut end = self.max_output_bytes;
-            // Backtrack to nearest valid UTF-8 character boundary
-            while end > 0 && !joined.is_char_boundary(end) {
+            while end > 0 && !slice.is_char_boundary(end) {
                 end -= 1;
             }
-            (format!("{}... [TRUNCATED]", &joined[..end]), true)
-        } else if truncated {
-            (format!("{joined}\n... [TRUNCATED]"), true)
+            (format!("{}... [TRUNCATED]", &slice[..end]), true)
+        } else if line_truncated {
+            (format!("{slice}\n... [TRUNCATED]"), true)
         } else {
-            (joined, false)
+            (slice.to_string(), false)
         }
     }
 }
@@ -269,17 +272,12 @@ impl Computer for LocalComputer {
         }
 
         let content = fs::read_to_string(&resolved).map_err(|e| ComputerError::Io(e.to_string()))?;
-        let lines: Vec<&str> = content.lines().collect();
 
-        // Convert 1-indexed human line numbers to 0-indexed slice bounds
+        // Convert 1-indexed human line numbers to 0-indexed slice bounds without whole-file allocation
         let start = start_line.unwrap_or(1).saturating_sub(1);
-        let end = end_line.unwrap_or(lines.len()).min(lines.len());
+        let count = end_line.unwrap_or(usize::MAX).saturating_sub(start);
 
-        if start >= lines.len() {
-            return Ok(String::new());
-        }
-
-        let selected = lines[start..end].join("\n");
+        let selected = content.lines().skip(start).take(count).collect::<Vec<_>>().join("\n");
         let (bounded, _) = self.bound_output(&selected);
         Ok(bounded)
     }
@@ -303,8 +301,8 @@ impl Computer for LocalComputer {
         let mut matches = Vec::new();
         let mut queue = vec![search_dir];
 
-        // Breadth-first traversal of directory tree
-        while let Some(current) = queue.pop() {
+        // Breadth-first traversal of directory tree with early termination on output limit
+        'search: while let Some(current) = queue.pop() {
             if let Ok(entries) = fs::read_dir(current) {
                 for entry in entries.flatten() {
                     let path = entry.path();
@@ -321,7 +319,7 @@ impl Computer for LocalComputer {
                                         .to_string();
                                     matches.push(format!("{rel}:{}: {line}", line_idx + 1));
                                     if matches.len() >= self.max_output_lines {
-                                        break;
+                                        break 'search;
                                     }
                                 }
                             }
@@ -352,7 +350,7 @@ impl Computer for LocalComputer {
 
         if let Some(t) = target {
             // Sanitize target to ensure it is not an injected shell command or flag argument
-            if t.contains(';') || t.contains('&') || t.contains('|') || t.starts_with('-') {
+            if t.starts_with('-') || t.contains([';', '&', '|', '`', '$', '\n', '\r', '>', '<', '\\']) {
                 return Err(ComputerError::CommandDisallowed(format!(
                     "Disallowed test target: {t}"
                 )));
@@ -404,16 +402,16 @@ impl Computer for LocalComputer {
 
         let content = fs::read_to_string(&resolved).map_err(|e| ComputerError::Io(e.to_string()))?;
 
-        let matches: Vec<_> = content.match_indices(target).collect();
-        if matches.is_empty() {
+        let mut match_iter = content.match_indices(target);
+        if match_iter.next().is_none() {
             return Err(ComputerError::Io(format!(
                 "Target string '{target}' not found in '{path}'"
             )));
         }
-        if matches.len() > 1 {
+        if match_iter.next().is_some() {
+            let total = 2 + match_iter.count();
             return Err(ComputerError::Io(format!(
-                "Ambiguous edit: target string '{target}' appears {} times in '{path}'. Must be unique.",
-                matches.len()
+                "Ambiguous edit: target string '{target}' appears {total} times in '{path}'. Must be unique."
             )));
         }
 
