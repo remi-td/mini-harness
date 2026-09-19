@@ -3,11 +3,12 @@ use mini_harness::computer::{Computer, LocalComputer};
 use mini_harness::context::ContextConfig;
 use mini_harness::controller::{run, run_with_store, run_with_verification};
 use mini_harness::eval::run_evaluation;
-use mini_harness::model::FakeModel;
+use mini_harness::model::{FakeModel, Model, OpenRouterModel};
 use mini_harness::store::{replay_session, JsonlStore};
 use mini_harness::tools::{Capability, ToolRegistry};
 use mini_harness::types::{AcceptanceCriteria, Decision, Session};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use tempfile::tempdir;
 
 #[derive(Parser, Debug)]
@@ -25,6 +26,31 @@ enum Commands {
         /// Session number (1, 2, 3, or 4)
         #[arg(default_value_t = 4)]
         session: u8,
+
+        /// Run with live OpenRouter model instead of deterministic FakeModel
+        #[arg(long)]
+        live: bool,
+
+        /// OpenRouter model ID (defaults to OPENROUTER_MODEL env var or ~deepseek/deepseek-flash-latest)
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Run an agent task against a workspace using OpenRouter
+    Run {
+        /// The task prompt for the agent
+        task: String,
+
+        /// Workspace directory to bind the Agent Computer to (defaults to a temporary directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+
+        /// Maximum allowed loop turns
+        #[arg(long, default_value_t = 8)]
+        max_steps: usize,
+
+        /// OpenRouter model ID (defaults to OPENROUTER_MODEL env var or ~deepseek/deepseek-flash-latest)
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Run the 10-task benchmark evaluation suite
     Eval,
@@ -33,17 +59,29 @@ enum Commands {
 fn main() {
     let cli = Cli::parse();
 
-    match cli.command.unwrap_or(Commands::Demo { session: 4 }) {
-        Commands::Demo { session } => match session {
-            1 => run_demo_1(),
-            2 => run_demo_2(),
-            3 => run_demo_3(),
-            4 => run_demo_4(),
+    match cli.command.unwrap_or(Commands::Demo {
+        session: 4,
+        live: false,
+        model: None,
+    }) {
+        Commands::Demo { session, live, model } => match session {
+            1 => run_demo_1(live, model),
+            2 => run_demo_2(live, model),
+            3 => run_demo_3(live, model),
+            4 => run_demo_4(live, model),
             _ => {
                 eprintln!("Invalid session number: {session}. Please choose 1, 2, 3, or 4.");
                 std::process::exit(1);
             }
         },
+        Commands::Run {
+            task,
+            workspace,
+            max_steps,
+            model,
+        } => {
+            run_live_task(&task, workspace, max_steps, model);
+        }
         Commands::Eval => {
             println!("Running mini-harness benchmark evaluation...");
             let report = run_evaluation();
@@ -52,28 +90,48 @@ fn main() {
     }
 }
 
-fn run_demo_1() {
-    println!("=== Mini-Harness: Session 1 Demo (The Loop) ===\n");
+fn get_model(live: bool, model_override: Option<String>, default_decisions: Vec<Decision>) -> Box<dyn Model> {
+    if live {
+        match OpenRouterModel::from_env(model_override) {
+            Ok(m) => {
+                println!("  [Model Provider] Connected to OpenRouter (Model: {})\n", m.model_name());
+                Box::new(m)
+            }
+            Err(e) => {
+                eprintln!("Error initializing OpenRouter: {e}");
+                eprintln!("Ensure OPENROUTER_API_KEY is set in your environment or .env file.");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        println!("  [Model Provider] Using deterministic FakeModel (offline mode)\n");
+        Box::new(FakeModel::from_decisions(default_decisions))
+    }
+}
+
+fn run_demo_1(live: bool, model_override: Option<String>) {
+    println!("=== Mini-Harness: Session 1 Demo (The Loop) ===");
     let mut session = Session::new(
         "sess-1",
-        "Find the database password in config.json and report it.",
+        "Inspect config.json and report what db_host is configured.",
         5,
     );
 
-    let decisions = vec![
+    let scripted = vec![
         Decision::ToolCall {
             call_id: "c1".to_string(),
             name: "read_file".to_string(),
             arguments: serde_json::json!({ "path": "config.json" }),
         },
         Decision::Final {
-            text: "The database password in config.json is 's3cr3t_p@ss!'".to_string(),
+            text: "The db_host is localhost.".to_string(),
         },
     ];
-    let mut model = FakeModel::from_decisions(decisions);
+
+    let mut model = get_model(live, model_override, scripted);
 
     let status = run(&mut session, &mut model, |name, args| {
-        println!("  -> [Tool Dispatch] name={name}, args={args}");
+        println!("  -> [Harness Tool Dispatch] name={name}, args={args}");
         if name == "read_file" {
             Ok(r#"{"db_host": "localhost", "db_pass": "s3cr3t_p@ss!"}"#.to_string())
         } else {
@@ -83,25 +141,39 @@ fn run_demo_1() {
 
     println!("\nSession finished with status: {:?}", status);
     println!("Total turns: {}", session.turns.len());
-    println!("Session 1 demo completed successfully!\n");
+    println!("\nTrajectory Trace:");
+    for turn in &session.turns {
+        match &turn.decision {
+            Decision::ToolCall { name, arguments, .. } => {
+                println!("  Turn {}: Call {name}({arguments})", turn.step);
+                if let Some(obs) = &turn.observation {
+                    println!("          Obs  {obs}");
+                }
+            }
+            Decision::Final { text } => {
+                println!("  Turn {}: Final {text}", turn.step);
+            }
+        }
+    }
+    println!("\nSession 1 demo completed successfully!\n");
 }
 
-fn run_demo_2() {
-    println!("=== Mini-Harness: Session 2 Demo (The Action Boundary) ===\n");
+fn run_demo_2(live: bool, model_override: Option<String>) {
+    println!("=== Mini-Harness: Session 2 Demo (The Action Boundary) ===");
     let temp_workspace = tempdir().expect("Failed to create tempdir");
     let computer = LocalComputer::new(temp_workspace.path()).expect("Failed to init computer");
 
     computer
-        .write_file("app.rs", "fn main() { println!(\"port 8080\"); }\n")
+        .write_file("app.rs", "fn main() {\n    println!(\"Server running on port 8080\");\n}\n")
         .unwrap();
 
     let registry = ToolRegistry::new();
     let mut granted_caps = HashSet::new();
     granted_caps.insert(Capability::ReadFile);
-    // RunTests is NOT granted to show policy denial
+    // RunTests is NOT granted to demonstrate policy denial
 
     let mut session = Session::new("sess-2", "Check server port in app.rs", 4);
-    let decisions = vec![
+    let scripted = vec![
         Decision::ToolCall {
             call_id: "c1".to_string(),
             name: "read_file".to_string(),
@@ -117,24 +189,32 @@ fn run_demo_2() {
         },
     ];
 
-    let mut model = FakeModel::from_decisions(decisions);
+    let mut model = get_model(live, model_override, scripted);
     let status = run(&mut session, &mut model, |name, args| {
         registry
             .dispatch(name, args, &granted_caps, &computer)
             .map_err(|e| e.to_string())
     });
 
-    println!("\nSession finished with status: {:?}", status);
+    println!("Session finished with status: {:?}", status);
     for turn in &session.turns {
-        if let Some(obs) = &turn.observation {
-            println!("  Step {}: Obs -> {obs}", turn.step);
+        match &turn.decision {
+            Decision::ToolCall { name, arguments, .. } => {
+                println!("  Step {}: Call {name}({arguments})", turn.step);
+                if let Some(obs) = &turn.observation {
+                    println!("          Obs  {obs}");
+                }
+            }
+            Decision::Final { text } => {
+                println!("  Step {}: Final {text}", turn.step);
+            }
         }
     }
-    println!("Session 2 demo completed successfully!\n");
+    println!("\nSession 2 demo completed successfully!\n");
 }
 
-fn run_demo_3() {
-    println!("=== Mini-Harness: Session 3 Demo (State & Context) ===\n");
+fn run_demo_3(live: bool, model_override: Option<String>) {
+    println!("=== Mini-Harness: Session 3 Demo (State & Context) ===");
     let temp_dir = tempdir().expect("Failed to create tempdir");
     let log_file = temp_dir.path().join("session_audit.jsonl");
 
@@ -142,8 +222,8 @@ fn run_demo_3() {
     let registry = ToolRegistry::new();
     let context_cfg = ContextConfig::default();
 
-    let mut session = Session::new("sess-3", "Search for server tokens", 5);
-    let decisions = vec![
+    let mut session = Session::new("sess-3", "Search for server tokens in .env and report", 5);
+    let scripted = vec![
         Decision::ToolCall {
             call_id: "c1".to_string(),
             name: "search_text".to_string(),
@@ -153,7 +233,8 @@ fn run_demo_3() {
             text: "Found token in .env: ABC-123".to_string(),
         },
     ];
-    let mut model = FakeModel::from_decisions(decisions);
+
+    let mut model = get_model(live, model_override, scripted);
 
     let status = run_with_store(
         &mut session,
@@ -166,7 +247,7 @@ fn run_demo_3() {
 
     println!("Session status: {:?}", status);
     let events = JsonlStore::read_events(&log_file).unwrap();
-    println!("Persisted events count: {}", events.len());
+    println!("Persisted events count in JSONL: {}", events.len());
 
     let replayed = replay_session(&events).unwrap();
     println!("Replayed session task: {}", replayed.task);
@@ -174,8 +255,8 @@ fn run_demo_3() {
     println!("Session 3 demo completed successfully with 100% replay fidelity!\n");
 }
 
-fn run_demo_4() {
-    println!("=== Mini-Harness: Session 4 Demo (Long Work & Proof) ===\n");
+fn run_demo_4(live: bool, model_override: Option<String>) {
+    println!("=== Mini-Harness: Session 4 Demo (Long Work & Proof) ===");
     let temp_dir = tempdir().expect("Failed to create tempdir");
     let log_file = temp_dir.path().join("session4_audit.jsonl");
     let mut store = JsonlStore::new(&log_file).unwrap();
@@ -191,14 +272,13 @@ fn run_demo_4() {
 
     let context_cfg = ContextConfig::default();
 
-    let mut session = Session::new("sess-4", "Update PORT from 3000 to 8080 and verify", 6)
+    let mut session = Session::new("sess-4", "Update PORT in main.py to 8080 and verify", 6)
         .with_acceptance(AcceptanceCriteria::FileContains {
             path: "main.py".to_string(),
             expected: "PORT = 8080".to_string(),
         });
 
-    let decisions = vec![
-        // 1. Model updates plan
+    let scripted = vec![
         Decision::ToolCall {
             call_id: "p1".to_string(),
             name: "update_plan".to_string(),
@@ -209,11 +289,9 @@ fn run_demo_4() {
                 ]
             }),
         },
-        // 2. Model tries to complete prematurely -> REJECTED by harness!
         Decision::Final {
             text: "I finished without making the edit!".to_string(),
         },
-        // 3. Model receives rejection observation, then applies edit
         Decision::ToolCall {
             call_id: "e1".to_string(),
             name: "edit_file".to_string(),
@@ -223,13 +301,12 @@ fn run_demo_4() {
                 "replacement": "PORT = 8080"
             }),
         },
-        // 4. Model emits Final after verified change -> ACCEPTED!
         Decision::Final {
             text: "PORT successfully updated to 8080 and verified.".to_string(),
         },
     ];
 
-    let mut model = FakeModel::from_decisions(decisions);
+    let mut model = get_model(live, model_override, scripted);
 
     let status = run_with_verification(
         &mut session,
@@ -246,20 +323,100 @@ fn run_demo_4() {
 
     println!("Turn Trace:");
     for turn in &session.turns {
-        println!("  Step {}:", turn.step);
         match &turn.decision {
             Decision::ToolCall { name, arguments, .. } => {
-                println!("    Action: {name}({arguments})");
+                println!("  Turn {}: Action {name}({arguments})", turn.step);
                 if let Some(obs) = &turn.observation {
-                    println!("    Obs   : {}", obs.lines().next().unwrap_or(""));
+                    println!("          Obs    {}", obs.lines().next().unwrap_or(""));
                 }
             }
             Decision::Final { text } => {
-                println!("    Final : {text}");
+                println!("  Turn {}: Final  {text}", turn.step);
             }
         }
     }
 
     println!("\nFinal File Content: {:?}", computer.read_file("main.py", None, None).unwrap());
-    println!("\nSession 4 demo completed successfully!");
+    println!("\nSession 4 demo completed successfully!\n");
+}
+
+fn run_live_task(
+    task_prompt: &str,
+    workspace_dir: Option<PathBuf>,
+    max_steps: usize,
+    model_override: Option<String>,
+) {
+    println!("=== Mini-Harness: Live Autonomous Execution ===");
+    let temp_workspace = tempdir().expect("Failed to create temp workspace");
+    let workspace = workspace_dir.unwrap_or_else(|| temp_workspace.path().to_path_buf());
+
+    let computer = match LocalComputer::new(&workspace) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Failed to initialize workspace computer at {:?}: {e}", workspace);
+            std::process::exit(1);
+        }
+    };
+
+    println!("Workspace Sandbox: {:?}", computer.root());
+    println!("Task Goal        : {task_prompt}");
+    println!("Budget Limit     : {max_steps} steps");
+
+    let audit_log = workspace.join("audit.jsonl");
+    let mut store = JsonlStore::new(&audit_log).expect("Failed to create audit store");
+
+    let registry = ToolRegistry::new();
+    let mut granted_caps = HashSet::new();
+    granted_caps.insert(Capability::ReadFile);
+    granted_caps.insert(Capability::SearchText);
+    granted_caps.insert(Capability::EditFile);
+    granted_caps.insert(Capability::UpdatePlan);
+    granted_caps.insert(Capability::RunTests);
+
+    let mut model = match OpenRouterModel::from_env(model_override) {
+        Ok(m) => {
+            println!("Model Provider   : OpenRouter ({})\n", m.model_name());
+            m
+        }
+        Err(e) => {
+            eprintln!("Failed to configure OpenRouter model: {e}");
+            eprintln!("Please check your OPENROUTER_API_KEY in .env or environment.");
+            std::process::exit(1);
+        }
+    };
+
+    let context_cfg = ContextConfig::default();
+    let mut session = Session::new("live-session", task_prompt, max_steps);
+
+    println!("Starting autonomous control loop...\n");
+    let status = run_with_verification(
+        &mut session,
+        &mut model,
+        &registry,
+        &context_cfg,
+        &mut store,
+        &computer,
+        &granted_caps,
+    );
+
+    println!("\n=======================================================");
+    println!("Execution Finished: {:?}", status);
+    println!("Total Turns: {}", session.turns.len());
+    println!("Audit Log  : {:?}", audit_log);
+    println!("=======================================================\n");
+
+    for turn in &session.turns {
+        match &turn.decision {
+            Decision::ToolCall { name, arguments, .. } => {
+                println!("Step {}: Action -> {name}({arguments})", turn.step);
+                if let Some(obs) = &turn.observation {
+                    let first_line = obs.lines().next().unwrap_or("");
+                    println!("        Observation -> {first_line}");
+                }
+            }
+            Decision::Final { text } => {
+                println!("\n>>> Final Answer <<<\n{text}\n");
+            }
+        }
+    }
 }

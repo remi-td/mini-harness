@@ -80,8 +80,17 @@ In Session 1, we build the minimal core:
   ```json
   {"type": "final", "text": "Password found."}
   ```
-- **The `FakeModel` Pattern**:
-  Real LLM APIs introduce latency, non-determinism, and cost. By creating a `FakeModel` that implements the [`Model`](file:///Users/remi.turpaud/Code/mini-harness/src/model.rs) trait with a queue of scripted or generated decisions, we can write fast, deterministic unit tests that prove the controller handles every state transition correctly.
+- **The Pluggable `Model` Trait: `FakeModel` and `OpenRouterModel`**:
+  An agent harness must not be hardcoded to a single model provider or vendor SDK. We define a clean, single-method trait:
+  ```rust
+  pub trait Model {
+      fn complete(&mut self, prompt: &str) -> Result<Decision, ModelError>;
+  }
+  ```
+  We provide two implementations right from Session 1:
+  1. **`FakeModel`**: Uses scripted queues of decisions. This is the bedrock of deterministic unit testing, continuous integration, and reproducible debugging without incurring API costs.
+  2. **`OpenRouterModel`**: Connects via HTTP to OpenRouter (defaulting to **DeepSeek Flash Latest**, `~deepseek/deepseek-flash-latest`), automatically reading your `OPENROUTER_API_KEY` from `.env` or the environment. It also handles stripping markdown code fences (` ```json ... ``` `) so real-world LLMs parse reliably.
+
 
 ---
 
@@ -165,11 +174,27 @@ fn run(session: &mut Session, model: &mut impl Model, mut execute_tool: impl FnM
 ## 7. Build and Run Instructions
 
 ### Run the Session 1 Demo
-Execute the minimal loop demo directly:
+
+#### Option A: Offline Mode (Deterministic FakeModel)
 ```bash
-cargo run
+cargo run -- demo 1
 ```
-You will see the harness dispatch a `read_file` tool call, capture the file's JSON content as an observation, pass it to the model on turn 2, and cleanly exit with `RunStatus::Completed`.
+The harness drives a scripted trajectory with zero latency or API cost.
+
+#### Option B: Live Mode (OpenRouter with DeepSeek Flash Latest)
+Add your key to `.env` or set it in your environment:
+```bash
+OPENROUTER_API_KEY="sk-or-v1-..."
+```
+Then run live:
+```bash
+cargo run -- demo 1 --live
+```
+You can also swap models on the fly:
+```bash
+cargo run -- demo 1 --live --model anthropic/claude-3.5-sonnet
+```
+Observe the real model making tool requests and reasoning over returned observations!
 
 ### Run the Unit Tests
 ```bash

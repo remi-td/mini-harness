@@ -94,3 +94,15 @@ fn test_malformed_json_recovery_without_crashing() {
     // Turn 2 was the final answer
     assert!(matches!(session.turns[1].decision, Decision::Final { .. }));
 }
+
+#[test]
+fn test_parse_decision_strips_markdown_fences() {
+    let raw_fenced = "Here is my decision:\n```json\n{\"type\":\"final\",\"text\":\"fenced answer\"}\n```\nHope that helps!";
+    let decision = mini_harness::model::parse_decision(raw_fenced).unwrap();
+    assert_eq!(
+        decision,
+        Decision::Final {
+            text: "fenced answer".to_string()
+        }
+    );
+}

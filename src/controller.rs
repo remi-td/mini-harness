@@ -65,7 +65,20 @@ where
                     observation: Some(err_obs),
                 });
             }
-            Err(ModelError::ExhaustedOutputs) => {
+            Err(ModelError::Http(msg)) => {
+                session.budget.record_failure();
+                let err_obs = format!("Network/API error: {msg}");
+                session.turns.push(Turn {
+                    step,
+                    decision: Decision::ToolCall {
+                        call_id: format!("err-{step}"),
+                        name: "api_error".to_string(),
+                        arguments: serde_json::json!({ "error": msg }),
+                    },
+                    observation: Some(err_obs),
+                });
+            }
+            Err(ModelError::Configuration(_)) | Err(ModelError::ExhaustedOutputs) => {
                 session.status = RunStatus::Failed;
                 return session.status;
             }
@@ -214,7 +227,33 @@ where
                     observation: Some(err_obs),
                 });
             }
-            Err(ModelError::ExhaustedOutputs) => {
+            Err(ModelError::Http(msg)) => {
+                session.budget.record_failure();
+                let err_obs = format!("Network/API error: {msg}");
+                let err_event = Event {
+                    id: session.events.len() as u64 + 1,
+                    timestamp_ms: 0,
+                    kind: EventKind::ToolResult,
+                    payload: serde_json::json!({
+                        "call_id": format!("err-{step}"),
+                        "observation": &err_obs,
+                        "is_error": true
+                    }),
+                };
+                let _ = store.append(&err_event);
+                session.events.push(err_event);
+
+                session.turns.push(Turn {
+                    step,
+                    decision: Decision::ToolCall {
+                        call_id: format!("err-{step}"),
+                        name: "api_error".to_string(),
+                        arguments: serde_json::json!({ "error": msg }),
+                    },
+                    observation: Some(err_obs),
+                });
+            }
+            Err(ModelError::Configuration(_)) | Err(ModelError::ExhaustedOutputs) => {
                 session.status = RunStatus::Failed;
                 return session.status;
             }
@@ -262,6 +301,7 @@ where
             return session.status;
         }
 
+        println!("  [Turn {}] Requesting model decision...", session.budget.current_step + 1);
         let prompt = build_context(session, registry.specs(), context_cfg);
         let decision_res = model.complete(&prompt);
 
@@ -270,6 +310,7 @@ where
 
         match decision_res {
             Ok(ref dec @ Decision::Final { ref text }) => {
+                println!("  [Turn {step}] Model proposed Final answer.");
                 // 1. Evidence-based verification check
                 let verification_result = match &session.acceptance_criteria {
                     AcceptanceCriteria::None => Ok(()),
@@ -358,6 +399,7 @@ where
                 ref name,
                 ref arguments,
             }) => {
+                println!("  [Turn {step}] Model requested tool: {name}({arguments})");
                 let call_event = Event {
                     id: session.events.len() as u64 + 1,
                     timestamp_ms: 0,
@@ -384,6 +426,11 @@ where
                         (format!("Error executing {name}: {err}"), true)
                     }
                 };
+
+                println!(
+                    "  [Turn {step}] Observation: {}",
+                    observation.lines().next().unwrap_or("")
+                );
 
                 let result_event = Event {
                     id: session.events.len() as u64 + 1,
@@ -434,7 +481,33 @@ where
                     observation: Some(err_obs),
                 });
             }
-            Err(ModelError::ExhaustedOutputs) => {
+            Err(ModelError::Http(msg)) => {
+                session.budget.record_failure();
+                let err_obs = format!("Network/API error: {msg}");
+                let err_event = Event {
+                    id: session.events.len() as u64 + 1,
+                    timestamp_ms: 0,
+                    kind: EventKind::ToolResult,
+                    payload: serde_json::json!({
+                        "call_id": format!("err-{step}"),
+                        "observation": &err_obs,
+                        "is_error": true
+                    }),
+                };
+                let _ = store.append(&err_event);
+                session.events.push(err_event);
+
+                session.turns.push(Turn {
+                    step,
+                    decision: Decision::ToolCall {
+                        call_id: format!("err-{step}"),
+                        name: "api_error".to_string(),
+                        arguments: serde_json::json!({ "error": msg }),
+                    },
+                    observation: Some(err_obs),
+                });
+            }
+            Err(ModelError::Configuration(_)) | Err(ModelError::ExhaustedOutputs) => {
                 session.status = RunStatus::Failed;
                 return session.status;
             }

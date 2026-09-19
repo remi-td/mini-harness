@@ -48,25 +48,46 @@ task + prior facts → build context → model decision
 
 ## Quickstart & CLI Commands
 
-### 1. Run the Pedagogical Demos
+### 1. Model Configuration (Offline vs. Live OpenRouter)
 
-You can run self-contained interactive demonstrations for any session directly from `main`:
+The harness supports two model modes:
+- **Offline Mode (Default for automated tests & demos)**: Uses `FakeModel` for fast, zero-cost, deterministic execution.
+- **Live Mode (OpenRouter)**: Uses `OpenRouterModel` to connect to actual LLMs. By default, it uses **DeepSeek Flash Latest** (`~deepseek/deepseek-flash-latest`), but any model on OpenRouter can be configured.
 
+To enable live mode, add your API key to `.env` or your shell:
 ```bash
-# Session 1: Minimal control loop with fake model
-cargo run -- demo 1
-
-# Session 2: Capability checks and sandboxed path traversal defense
-cargo run -- demo 2
-
-# Session 3: JSONL append-only audit logging and 100% replay fidelity
-cargo run -- demo 3
-
-# Session 4: Verified bug fix with acceptance rejection and safe edits
-cargo run -- demo 4
+OPENROUTER_API_KEY="sk-or-v1-..."
+# Optional: override default model
+# OPENROUTER_MODEL="anthropic/claude-3.5-sonnet"
 ```
 
-### 2. Run the 10-Task Evaluation Benchmark Suite
+### 2. Run the Pedagogical Demos
+
+You can run self-contained demonstrations for any session in either offline or live mode:
+
+```bash
+# Run Session 1 offline (FakeModel)
+cargo run -- demo 1
+
+# Run Session 1 live with OpenRouter (DeepSeek Flash Latest)
+cargo run -- demo 1 --live
+
+# Run Session 2 live (Action Boundary & Capability Checks)
+cargo run -- demo 2 --live
+
+# Run Session 4 live with custom model override
+cargo run -- demo 4 --live --model anthropic/claude-3.5-sonnet
+```
+
+### 3. Run Custom Autonomous Tasks Live
+
+You can task the harness with solving arbitrary coding tasks in a sandboxed workspace:
+
+```bash
+cargo run -- run "Inspect the workspace, find all TODO comments in src/, and summarize them"
+```
+
+### 4. Run the 10-Task Evaluation Benchmark Suite
 
 Run the automated local evaluation runner to grade the harness against 10 concrete test scenarios:
 
@@ -96,7 +117,7 @@ Summary: 10/10 tasks passed (100.0% pass rate)
 ==========================================================================
 ```
 
-### 3. Run All Integration Tests
+### 5. Run All Integration Tests
 
 ```bash
 cargo test
