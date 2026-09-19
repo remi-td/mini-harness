@@ -34,7 +34,7 @@ In Session 3, we implement:
 ### 1. Append-Only JSONL Event Store (`JsonlStore`)
 Every externally meaningful occurrence is recorded as an immutable [`Event`](file:///Users/remi.turpaud/Code/mini-harness/src/types.rs):
 - `id`: Monotonically increasing sequence number.
-- `timestamp_ms`: System timestamp.
+- `timestamp_ms`: Wall-clock UNIX timestamp in milliseconds (derived from `std::time::SystemTime`), enabling granular post-mortem latency and timing analysis.
 - `kind`: `Task`, `ModelDecision`, `ToolCall`, `ToolResult`, `Status`, `Final`.
 - `payload`: Structured JSON payload.
 
@@ -167,7 +167,11 @@ fn run_with_store(session: &mut Session, store: &mut JsonlStore) -> RunStatus {
 
 ### Run the Session 3 Demo
 ```bash
-cargo run
+# Offline mode (scripted fake model)
+cargo run -- demo 3
+
+# Live mode (with OpenRouter)
+cargo run -- demo 3 --live
 ```
 This initializes a session, executes a multi-step investigation, writes every event to a `.jsonl` audit log, reads the raw events back from disk, and proves 100% replay fidelity!
 

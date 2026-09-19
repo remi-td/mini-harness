@@ -52,12 +52,12 @@ If a session attempts to invoke a tool for which it lacks the corresponding capa
 
 ### 2. Typed Tool Contracts (`ToolSpec`)
 Each tool is registered with:
-- `name`: Machine-readable identifier.
+- `name`: Machine-readable identifier (`read_file`, `write_file`, `search_text`, `run_tests`).
 - `description`: Human and model-readable description.
 - `required_capability`: The permission needed to call it.
 - `input_schema`: JSON schema specifying expected arguments and required fields.
 
-Before any tool logic executes, arguments are validated. Missing fields or type mismatches return `invalid_arguments`.
+Before any tool logic executes, arguments are validated. Missing fields or type mismatches return `invalid_arguments`. The `write_file` tool automatically creates any necessary parent directories inside the workspace while guaranteeing that no path escapes the sandbox.
 
 ### 3. The Agent Computer (`LocalComputer`)
 The computer is the physical execution boundary. For our local harness:
@@ -73,7 +73,7 @@ The computer is the physical execution boundary. For our local harness:
 1. **Path Traversal & Symlink Attacks**:
    Attackers often use `../../` or symlinks pointing outside the workspace to escape sandboxes. Resolving paths via `.canonicalize()` and verifying `canonical_path.starts_with(workspace_root)` is required.
 2. **The Ambient Shell Fallacy**:
-   Giving an agent a general `bash` tool sounds flexible, but it gives the model ambient shell authority: network egress, environment variables, background processes, and privilege escalation. Disallowing general shells in favor of domain-specific typed tools (`run_tests`, `read_file`, `search_text`) drastically reduces attack surface.
+   Giving an agent a general `bash` tool sounds flexible, but it gives the model ambient shell authority: network egress, environment variables, background processes, and privilege escalation. Disallowing general shells in favor of domain-specific typed tools (`run_tests`, `read_file`, `write_file`, `search_text`) drastically reduces attack surface.
 3. **Graceful Error Normalization**:
    When a tool fails (e.g., file not found or permission denied), the harness must **never panic or abort**. The error must be formatted as an observation and returned to the model. The model can then adjust its strategy.
 
@@ -83,10 +83,12 @@ The computer is the physical execution boundary. For our local harness:
 
 - **Defense in Depth: Policy vs. Computer**:
   We enforce two distinct layers:
-  - *Capability Policy*: Decides *if* the session is allowed to call `read_file` or `run_tests`.
+  - *Capability Policy*: Decides *if* the session is allowed to call `read_file`, `write_file`, or `run_tests`.
   - *Agent Computer*: Ensures that *even if* a tool runs, it cannot access files outside its root directory or execute disallowed binaries.
 - **Pre-Authorized Capabilities over Interactive Prompts**:
   Requiring user confirmation on every single file read makes unattended workflows impossible. Pre-authorizing safe capabilities against an isolated sandbox delivers high autonomy with strict safety bounds.
+- **Microsecond Tool Latency vs. Second-Scale Model Latency**:
+  Local computer operations (`read_file`, `write_file`, `search_text`) execute in **microseconds to low milliseconds** (typically 50µs to 2ms). In contrast, foundation models spend seconds reasoning and streaming tokens. This disparity highlights why tool execution should be fast, synchronous, and local.
 - **Output Truncation with Slicing**:
   Instead of failing when output is large, `bound_output` slices the text to the configured byte limit while respecting UTF-8 character boundaries (`is_char_boundary`), appending `... [TRUNCATED]`.
 
@@ -123,7 +125,7 @@ The computer is the physical execution boundary. For our local harness:
                           │ Safe                                       │
                           ▼                                            │
                ┌───────────────────────┐                               │
-               │ Execute in Sandbox    │                               │
+               │ Execute in Sandbox    │ (Microsecond latency)         │
                └──────────┬────────────┘                               │
                           │                                            │
                           ▼                                            │
@@ -174,7 +176,11 @@ fn dispatch_tool(registry: &ToolRegistry, session: &Session, computer: &LocalCom
 
 ### Run the Session 2 Demo
 ```bash
-cargo run
+# Offline mode (scripted fake model)
+cargo run -- demo 2
+
+# Live mode (with OpenRouter)
+cargo run -- demo 2 --live
 ```
 Watch the demo create an ephemeral workspace, permit a legitimate `read_file` request, and block an unauthorized `run_tests` request with a clear `capability_missing` observation.
 
@@ -182,12 +188,13 @@ Watch the demo create an ephemeral workspace, permit a legitimate `read_file` re
 ```bash
 cargo test --test session2_test
 ```
-This runs 5 comprehensive security tests:
+This executes all 6 comprehensive security tests:
 1. `test_path_traversal_attack_rejected`: Verifies that `../../etc/passwd` is denied.
 2. `test_missing_capability_rejected`: Proves that ungranted tools cannot be invoked.
 3. `test_malformed_arguments_rejected`: Confirms schema validation catches missing fields.
 4. `test_arbitrary_shell_injection_rejected_in_run_tests`: Ensures command arguments with `; rm -rf /` are rejected.
 5. `test_normal_tool_output_is_bounded`: Verifies that huge outputs are cleanly truncated.
+6. `test_write_file_creates_file_and_enforces_capability`: Verifies safe file and directory creation under `Capability::WriteFile`.
 
 ---
 

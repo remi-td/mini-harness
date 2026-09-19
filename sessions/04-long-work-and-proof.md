@@ -186,6 +186,8 @@ match decision {
 ## 7. Build and Run Instructions
 
 ### Run the Verification Demo
+
+#### Option A: Offline Mode (Deterministic FakeModel)
 ```bash
 cargo run -- demo 4
 ```
@@ -194,6 +196,68 @@ Observe the full causal chain:
 2. Model prematurely attempts to declare completion $\to$ **Harness rejects it** with a verification failure!
 3. Model applies the required edit using `edit_file`.
 4. Model declares completion $\to$ **Harness verifies the file content** and accepts!
+
+#### Option B: Live Mode (OpenRouter with DeepSeek Flash Latest)
+```bash
+cargo run -- demo 4 --live
+```
+```text
+=== Mini-Harness: Session 4 Demo (Long Work & Proof) ===
+  [Model Provider] Connected to OpenRouter (Model: ~deepseek/deepseek-flash-latest)
+
+  [Turn 1] Requesting model decision...
+  [Turn 1] Model completed in 3.35s -> ToolCall: read_file({"path":"main.py"})
+  [Turn 1] Tool 'read_file' executed in 2.24ms -> PORT = 3000
+  [Turn 2] Requesting model decision...
+  [Turn 2] Model completed in 4.90s -> ToolCall: edit_file({"path":"main.py","replacement":"PORT = 8080","target":"PORT = 3000"})
+  [Turn 2] Tool 'edit_file' executed in 354.17µs -> Successfully edited 'main.py':
+  [Turn 3] Requesting model decision...
+  [Turn 3] Model completed in 4.18s -> ToolCall: read_file({"path":"main.py"})
+  [Turn 3] Tool 'read_file' executed in 3.40ms -> PORT = 8080
+  [Turn 4] Requesting model decision...
+  [Turn 4] Model completed in 7.09s -> Proposed Final Answer.
+Session status: Completed (took 19.53s)
+Turns executed: 4
+
+Turn Trace:
+  Turn 1: Action read_file({"path":"main.py"})
+          Obs    PORT = 3000
+  Turn 2: Action edit_file({"path":"main.py","replacement":"PORT = 8080","target":"PORT = 3000"})
+          Obs    Successfully edited 'main.py':
+  Turn 3: Action read_file({"path":"main.py"})
+          Obs    PORT = 8080
+  Turn 4: Final  Updated PORT in main.py to 8080 and verified the file now contains `PORT = 8080`.
+
+Final File Content: "PORT = 8080"
+
+Session 4 demo completed successfully!
+```
+
+### Run Custom Live Autonomous Tasks
+You can direct the agent to solve tasks in an isolated workspace:
+```bash
+cargo run -- run "Create a file named welcome.txt containing 'Welcome to mini-harness' and verify that it exists."
+```
+```text
+=== Mini-Harness: Live Autonomous Execution ===
+Starting autonomous control loop...
+
+  [Turn 1] Requesting model decision...
+  [Turn 1] Model completed in 5.93s -> ToolCall: write_file({"content":"Welcome to mini-harness","path":"welcome.txt"})
+  [Turn 1] Tool 'write_file' executed in 1.15ms -> Successfully wrote 23 bytes to 'welcome.txt'
+  [Turn 2] Requesting model decision...
+  [Turn 2] Model completed in 2.37s -> ToolCall: read_file({"path":"welcome.txt"})
+  [Turn 2] Tool 'read_file' executed in 565.62µs -> Welcome to mini-harness
+  [Turn 3] Requesting model decision...
+  [Turn 3] Model completed in 1.99s -> Proposed Final Answer.
+
+=======================================================
+Execution Finished: Completed
+Total Turns       : 3
+Total Duration    : 10.29s
+Audit Log         : ".../audit.jsonl"
+=======================================================
+```
 
 ### Run the 10-Task Evaluation Benchmark
 ```bash
@@ -225,7 +289,7 @@ Summary: 10/10 tasks passed (100.0% pass rate)
 ```bash
 cargo test
 ```
-All 14 tests across the four sessions execute and pass in milliseconds.
+All 17 tests across the four sessions execute and pass in milliseconds.
 
 ---
 
@@ -242,7 +306,7 @@ All 14 tests across the four sessions execute and pass in milliseconds.
 ## 9. Next Steps and Exploration
 
 Now that you have built the complete modern harness, here are exciting directions to explore:
-1. **Real LLM Integration**: Implement the `Model` trait with an HTTP adapter calling Claude 3.7 / Anthropic Messages API or OpenAI Responses API.
-2. **Unified Diff Patching**: Extend `edit_file` to parse and apply standard Unified Diffs (`git diff`).
-3. **MCP Tool Bridge**: Create an adapter that reads Model Context Protocol (`mcp_config.json`) and exposes MCP tools into your `ToolRegistry`.
-4. **Containerized Computer**: Swap `LocalComputer` for a `DockerComputer` that spins up a throwaway container for full rootfs isolation.
+1. **Unified Diff Patching**: Extend `edit_file` to parse and apply standard Unified Diffs (`git diff`).
+2. **MCP Tool Bridge**: Create an adapter that reads Model Context Protocol (`mcp_config.json`) and exposes MCP tools into your `ToolRegistry`.
+3. **Containerized Computer**: Swap `LocalComputer` for a `DockerComputer` that spins up a throwaway container for full rootfs isolation.
+4. **Multi-Model Orchestration**: Route planning tasks to high-capacity reasoning models while executing repetitive search-and-replace tools with ultra-low-latency flash models.

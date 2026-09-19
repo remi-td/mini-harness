@@ -122,7 +122,35 @@ Summary: 10/10 tasks passed (100.0% pass rate)
 ```bash
 cargo test
 ```
-Executes all 14 integration tests across the four sessions verifying loop control, security boundaries, replay identity, and evidence verification.
+Executes all 17 integration tests across the four sessions verifying loop control, security boundaries, file creation and mutations, replay identity, and evidence verification.
+
+---
+
+## Latency, Observability & Performance
+
+When working with modern agentic harnesses, execution latency comes from two radically different layers:
+1. **Model Generation Latency**: Foundation models (such as `deepseek-flash` with internal reasoning tokens) generate thought chains before outputting decisions, typically taking **2 to 15 seconds** per turn over the network.
+2. **Tool Execution Latency**: Sandboxed computer tools (`read_file`, `write_file`, `edit_file`, `search_text`) run locally on native hardware in **microseconds to milliseconds** (typically 50µs to 2ms).
+
+`mini-harness` instruments both layers using `std::time::Instant` and timestamps events in milliseconds:
+```text
+  [Turn 1] Requesting model decision...
+  [Turn 1] Model completed in 5.93s -> ToolCall: write_file({"content":"...","path":"welcome.txt"})
+  [Turn 1] Tool 'write_file' executed in 1.15ms -> Successfully wrote 23 bytes to 'welcome.txt'
+  [Turn 2] Requesting model decision...
+  [Turn 2] Model completed in 2.37s -> ToolCall: read_file({"path":"welcome.txt"})
+  [Turn 2] Tool 'read_file' executed in 565.62µs -> Welcome to mini-harness
+  [Turn 3] Requesting model decision...
+  [Turn 3] Model completed in 1.99s -> Proposed Final Answer.
+
+=======================================================
+Execution Finished: Completed
+Total Turns       : 3
+Total Duration    : 10.29s
+Audit Log         : ".../audit.jsonl"
+=======================================================
+```
+This gives operators real-time feedback at every step, ensures the harness never appears frozen during network reasoning calls, and records millisecond-precision timing in the append-only JSONL audit log.
 
 ---
 
@@ -154,16 +182,16 @@ git checkout main
 ```text
 src/
 ├── types.rs       # Canonical types: Session, Budget, Decision, Event, RunStatus
-├── model.rs       # Model trait, decision parser, and FakeModel test adapter
+├── model.rs       # Model trait, robust decision parser, FakeModel, OpenRouterModel
 ├── computer.rs    # Computer trait & LocalComputer (sandbox, path traversal defense)
-├── tools.rs       # ToolSpec, ToolRegistry, Capability allowlist, validation, dispatch
+├── tools.rs       # ToolSpec, ToolRegistry, Capability allowlist (read/write/edit/search/test/plan/subagent)
 ├── store.rs       # JsonlStore (append-only events) and replay_session
 ├── context.rs     # Bounded context builder with sliding-window compaction
-├── controller.rs  # Core control loop, step execution, and verification gates
+├── controller.rs  # Core control loop, step execution, latency tracking, verification gates
 ├── plan.rs        # Typed checklist engine (Pending -> Running -> Verified)
 ├── eval.rs        # 10-task evaluation benchmark testbed
 ├── lib.rs         # Library module exports
-└── main.rs        # Multi-session CLI runner (demo, eval)
+└── main.rs        # Interactive CLI runner (demo 1..4, run, eval)
 ```
 
 ---
@@ -174,3 +202,4 @@ src/
 - **Zero Microservices**: Runs in a single lightweight process.
 - **Events over Transcripts**: Transcripts are ephemeral views; JSONL events are truth.
 - **Proof over Prose**: An LLM saying *"I fixed it"* is unproven; environment test exit codes are proof.
+- **Transparent Latency**: Clear wall-clock measurement distinguishes model thinking time from tool execution time.

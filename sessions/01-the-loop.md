@@ -89,8 +89,17 @@ In Session 1, we build the minimal core:
   ```
   We provide two implementations right from Session 1:
   1. **`FakeModel`**: Uses scripted queues of decisions. This is the bedrock of deterministic unit testing, continuous integration, and reproducible debugging without incurring API costs.
-  2. **`OpenRouterModel`**: Connects via HTTP to OpenRouter (defaulting to **DeepSeek Flash Latest**, `~deepseek/deepseek-flash-latest`), automatically reading your `OPENROUTER_API_KEY` from `.env` or the environment. It also handles stripping markdown code fences (` ```json ... ``` `) so real-world LLMs parse reliably.
+  2. **`OpenRouterModel`**: Connects via blocking HTTP (`ureq`) to OpenRouter (defaulting to **DeepSeek Flash Latest**, `~deepseek/deepseek-flash-latest`), automatically reading your `OPENROUTER_API_KEY` from `.env` or the environment.
 
+- **Robust Model Parsing & Schema Normalization**:
+  Real-world LLMs rarely emit sterile JSON. They output conversational chatter (*"I will now inspect config.json"*), markdown fences (````json\n{...}\n````), or slight schema variations (e.g. omitting `"type": "tool_call"` or returning OpenAI-style `tool_calls` arrays). Our `parse_decision` function handles this cleanly in three stages:
+  1. Direct parse attempt for clean JSON.
+  2. Outer fence stripping (`rfind("```")`) and brace extraction (`{ ... }`).
+  3. Graceful schema normalization into `Decision::ToolCall` or `Decision::Final`.
+  If all parsing fails, the error is fed back to the model as an observation, giving the agent a turn to correct its syntax without crashing.
+
+- **Turn Latency & Observability**:
+  Different models exhibit radically different latencies. Non-reasoning models may respond in 1–2 seconds, while reasoning models (such as `deepseek-flash` generating internal thought tokens) can take 10–20 seconds per turn. We wrap model completions with `std::time::Instant` to log real-time elapsed durations, keeping the operator informed that the agent is actively thinking rather than hanging.
 
 ---
 
@@ -112,7 +121,7 @@ In Session 1, we build the minimal core:
          └─────────┬────────┘
                    │
          ┌─────────▼────────┐
-         │  Model Complete  │ (f(context) -> Decision)
+         │  Model Complete  │ (f(context) -> Decision) [Time elapsed recorded]
          └─────────┬────────┘
                    │
       ┌────────────┴────────────┐
@@ -140,7 +149,9 @@ fn run(session: &mut Session, model: &mut impl Model, mut execute_tool: impl FnM
         }
 
         let prompt = format_prompt(session);
+        let start = Instant::now();
         let decision = model.complete(&prompt);
+        let duration = start.elapsed();
         session.budget.increment();
 
         match decision {
@@ -164,7 +175,7 @@ fn run(session: &mut Session, model: &mut impl Model, mut execute_tool: impl FnM
 
 ### Links to the Code
 - Core Data Structures: [`src/types.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/types.rs)
-- Model Trait & Fake Model: [`src/model.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/model.rs)
+- Model Trait, Parser & Adapters: [`src/model.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/model.rs)
 - The Control Loop: [`src/controller.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/controller.rs)
 - Runnable Demo: [`src/main.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/main.rs)
 - Replay Tests: [`tests/session1_test.rs`](file:///Users/remi.turpaud/Code/mini-harness/tests/session1_test.rs)
@@ -190,20 +201,37 @@ Then run live:
 ```bash
 cargo run -- demo 1 --live
 ```
+```text
+=== Mini-Harness: Session 1 Demo (The Loop) ===
+  [Model Provider] Connected to OpenRouter (Model: ~deepseek/deepseek-flash-latest)
+
+  -> [Harness Tool Dispatch] name=read_file, args={"path":"config.json"}
+
+Session finished with status: Completed (took 30.95s)
+Total turns: 2
+
+Trajectory Trace:
+  Turn 1: Call read_file({"path":"config.json"})
+          Obs  {"db_host": "localhost", "db_pass": "s3cr3t_p@ss!"}
+  Turn 2: Final The configured db_host is `localhost`.
+
+Session 1 demo completed successfully!
+```
 You can also swap models on the fly:
 ```bash
 cargo run -- demo 1 --live --model anthropic/claude-3.5-sonnet
 ```
-Observe the real model making tool requests and reasoning over returned observations!
 
 ### Run the Unit Tests
 ```bash
 cargo test --test session1_test
 ```
-This runs three deterministic tests:
+This executes all 5 deterministic tests:
 1. `test_controller_drives_turns_and_reaches_completion`: Proves turn progression and state recording.
 2. `test_budget_exhaustion_stops_run`: Proves that a looping model cannot exceed `max_steps`.
 3. `test_malformed_json_recovery_without_crashing`: Proves that invalid model syntax is fed back as an observation without terminating the harness process.
+4. `test_parse_decision_strips_markdown_fences`: Verifies stripping of ````json ... ```` fences without mutilating internal content.
+5. `test_parse_decision_normalizes_flexible_llm_schemas`: Proves support for implicit tool calls and OpenAI-style schemas.
 
 ---
 
