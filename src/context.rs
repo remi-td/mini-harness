@@ -49,6 +49,12 @@ pub fn build_context(session: &Session, tools: &[ToolSpec], config: &ContextConf
         session.budget.max_tool_failures
     ));
 
+    if let Some(plan) = &session.plan {
+        out.push_str("### ACTIVE PLAN CHECKLIST\n");
+        out.push_str(&plan.render_summary());
+        out.push('\n');
+    }
+
     // 3. Compact Progress Summary (from events)
     let total_turns = session.turns.len();
     out.push_str("### PROGRESS SUMMARY\n");

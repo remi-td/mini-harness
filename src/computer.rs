@@ -49,6 +49,8 @@ pub trait Computer {
 
     fn write_file(&self, path: &str, content: &str) -> Result<(), ComputerError>;
 
+    fn edit_file(&self, path: &str, target: &str, replacement: &str) -> Result<String, ComputerError>;
+
     fn root(&self) -> &Path;
 }
 
@@ -272,6 +274,37 @@ impl Computer for LocalComputer {
         }
         fs::write(resolved, content).map_err(|e| ComputerError::Io(e.to_string()))?;
         Ok(())
+    }
+
+    fn edit_file(&self, path: &str, target: &str, replacement: &str) -> Result<String, ComputerError> {
+        let resolved = self.safe_resolve(path)?;
+        if !resolved.exists() || !resolved.is_file() {
+            return Err(ComputerError::FileNotFound(path.to_string()));
+        }
+
+        let content = fs::read_to_string(&resolved).map_err(|e| ComputerError::Io(e.to_string()))?;
+
+        let matches: Vec<_> = content.match_indices(target).collect();
+        if matches.is_empty() {
+            return Err(ComputerError::Io(format!(
+                "Target string '{target}' not found in '{path}'"
+            )));
+        }
+        if matches.len() > 1 {
+            return Err(ComputerError::Io(format!(
+                "Ambiguous edit: target string '{target}' appears {} times in '{path}'. Must be unique.",
+                matches.len()
+            )));
+        }
+
+        let new_content = content.replacen(target, replacement, 1);
+        fs::write(&resolved, new_content).map_err(|e| ComputerError::Io(e.to_string()))?;
+
+        Ok(format!(
+            "Successfully edited '{path}':\n- {}\n+ {}",
+            target.trim(),
+            replacement.trim()
+        ))
     }
 
     fn root(&self) -> &Path {

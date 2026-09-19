@@ -1,3 +1,4 @@
+use crate::plan::Plan;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +88,13 @@ pub struct Event {
     pub payload: serde_json::Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AcceptanceCriteria {
+    None,
+    FileContains { path: String, expected: String },
+    TestsMustPass,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -95,6 +103,8 @@ pub struct Session {
     pub budget: Budget,
     pub events: Vec<Event>,
     pub turns: Vec<Turn>,
+    pub plan: Option<Plan>,
+    pub acceptance_criteria: AcceptanceCriteria,
 }
 
 impl Session {
@@ -114,6 +124,13 @@ impl Session {
             budget: Budget::new(max_steps),
             events: vec![initial_event],
             turns: Vec::new(),
+            plan: None,
+            acceptance_criteria: AcceptanceCriteria::None,
         }
+    }
+
+    pub fn with_acceptance(mut self, criteria: AcceptanceCriteria) -> Self {
+        self.acceptance_criteria = criteria;
+        self
     }
 }

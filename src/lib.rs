@@ -1,7 +1,9 @@
 pub mod computer;
 pub mod context;
 pub mod controller;
+pub mod eval;
 pub mod model;
+pub mod plan;
 pub mod store;
 pub mod tools;
 pub mod types;
