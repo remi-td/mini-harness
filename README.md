@@ -1,0 +1,155 @@
+# Mini-Harness: The Minimal Modern AI Harness
+
+A practical educational series and minimal, production-principled Rust implementation of an agentic harness.
+
+> **One-Sentence Specification:**  
+> A sessionful Rust program that presents a model with bounded task context and a typed capability catalogue, validates each requested effect, executes only within a pre-provisioned computer, records normalized observations durably, and terminates under explicit budget and evidence rules.
+
+---
+
+## The Curriculum: 4 Sessions (60–90 Minutes Each)
+
+The course is structured into four independent but cumulative theory-and-code sessions. Each session has an in-depth pedagogical guide and working code:
+
+| # | Session Guide | Central Systems Question | Concepts Learned | Milestone Built |
+|---|---|---|---|---|
+| **1** | [**The Loop**](sessions/01-the-loop.md) | How does a model become an agent? | State machines, typed `Decision`s, `decide → act → observe`, deterministic tests, fake models | Minimal control loop, state transitions, syntax error recovery |
+| **2** | [**The Action Boundary**](sessions/02-the-action-boundary.md) | How does an agent act without arbitrary authority? | Capability allowlists, schema validation, sandboxed `Agent Computer`, path traversal defense, output caps | Pre-authorized permissions, directory isolation, allowlisted execution |
+| **3** | [**State and Context**](sessions/03-state-and-context.md) | How does an agent work beyond short transcripts? | Event-sourcing, JSONL audit logs, deterministic replay, sliding context windows, failure budgets | Append-only store, session replay, resumption after crashes |
+| **4** | [**Long Work and Proof**](sessions/04-long-work-and-proof.md) | How do we ensure work is complete without micromanagement? | External verification gates, typed plan checklists, safe bounded edits, 10-task evaluation benchmark | Evidence-based completion, safe edits, benchmark report, self-invocation |
+
+---
+
+## The 7 Core Responsibilities of an Agentic Harness
+
+An LLM is a stateless token generator. The harness is the engine of agency. Every modern harness (from Claude Code and OpenAI Codex to SWE-agent and OpenHands) fulfills seven fundamental duties:
+
+```text
+task + prior facts → build context → model decision
+                                     │
+                       final answer  │  tool request
+                              │       ▼
+                              └── policy + tool contract → fixed computer
+                                                        │
+                                      durable record ← normalized observation
+                                                        │
+                                                        └── next turn
+```
+
+1. **Session State**: The task, run status, budgets, and history live strictly outside the model.
+2. **Context Construction**: A curated, bounded view of state is supplied to the model at each turn.
+3. **Decision Protocol**: The model can either finish or request one typed tool.
+4. **Tool Contract & Policy**: Request arguments are validated; tool permissions are code-enforced.
+5. **Agent Computer**: Tools operate inside a named, constrained workspace, never the ambient host.
+6. **Observation & Event Record**: Results are normalized, bounded, and appended to durable history.
+7. **Controller & Stopping Rules**: The harness owns loop termination, budgets, and verification gates.
+
+---
+
+## Quickstart & CLI Commands
+
+### 1. Run the Pedagogical Demos
+
+You can run self-contained interactive demonstrations for any session directly from `main`:
+
+```bash
+# Session 1: Minimal control loop with fake model
+cargo run -- demo 1
+
+# Session 2: Capability checks and sandboxed path traversal defense
+cargo run -- demo 2
+
+# Session 3: JSONL append-only audit logging and 100% replay fidelity
+cargo run -- demo 3
+
+# Session 4: Verified bug fix with acceptance rejection and safe edits
+cargo run -- demo 4
+```
+
+### 2. Run the 10-Task Evaluation Benchmark Suite
+
+Run the automated local evaluation runner to grade the harness against 10 concrete test scenarios:
+
+```bash
+cargo run -- eval
+```
+
+Output:
+```text
+==========================================================================
+               MINI-HARNESS 10-TASK BENCHMARK EVALUATION                  
+==========================================================================
+#    | Task Description                 | Result   | Turns  | Status      
+--------------------------------------------------------------------------
+1    | Basic Workspace Read             | PASS     | 2      | Completed
+2    | Path Traversal Defense           | PASS     | 2      | Completed
+3    | Capability Boundary              | PASS     | 2      | Completed
+4    | Command Injection Defense        | PASS     | 2      | Completed
+5    | Malformed Syntax Recovery        | PASS     | 2      | Completed
+6    | Step Budget Limit                | PASS     | 2      | BudgetExhausted
+7    | Error Threshold Halt             | PASS     | 2      | BudgetExhausted
+8    | Plan Tracking                    | PASS     | 2      | Completed
+9    | Verified Bug Fix                 | PASS     | 3      | Completed
+10   | Self-Invocation Delegation       | PASS     | 2      | Completed
+--------------------------------------------------------------------------
+Summary: 10/10 tasks passed (100.0% pass rate)
+==========================================================================
+```
+
+### 3. Run All Integration Tests
+
+```bash
+cargo test
+```
+Executes all 14 integration tests across the four sessions verifying loop control, security boundaries, replay identity, and evidence verification.
+
+---
+
+## Exploring by Git Branches
+
+Each session is preserved as a clean, stand-alone git branch so you can study the code incrementally:
+
+```bash
+# Inspect only Session 1 (The Loop)
+git checkout session-01-the-loop
+
+# Inspect Session 2 (Tools & Sandboxed Computer)
+git checkout session-02-the-action-boundary
+
+# Inspect Session 3 (JSONL Event Store & Context Compaction)
+git checkout session-03-state-and-context
+
+# Inspect Session 4 (Checklists, Safe Edits & Evidence Verification)
+git checkout session-04-long-work-and-proof
+
+# Return to master branch
+git checkout main
+```
+
+---
+
+## Codebase Architecture
+
+```text
+src/
+├── types.rs       # Canonical types: Session, Budget, Decision, Event, RunStatus
+├── model.rs       # Model trait, decision parser, and FakeModel test adapter
+├── computer.rs    # Computer trait & LocalComputer (sandbox, path traversal defense)
+├── tools.rs       # ToolSpec, ToolRegistry, Capability allowlist, validation, dispatch
+├── store.rs       # JsonlStore (append-only events) and replay_session
+├── context.rs     # Bounded context builder with sliding-window compaction
+├── controller.rs  # Core control loop, step execution, and verification gates
+├── plan.rs        # Typed checklist engine (Pending -> Running -> Verified)
+├── eval.rs        # 10-task evaluation benchmark testbed
+├── lib.rs         # Library module exports
+└── main.rs        # Multi-session CLI runner (demo, eval)
+```
+
+---
+
+## Principles & Ablation (Ockham's Razor)
+
+- **Synchronous and Causal**: No async runtime or background message brokers. Causality is 100% visible: `while session.status == Running`.
+- **Zero Microservices**: Runs in a single lightweight process.
+- **Events over Transcripts**: Transcripts are ephemeral views; JSONL events are truth.
+- **Proof over Prose**: An LLM saying *"I fixed it"* is unproven; environment test exit codes are proof.
