@@ -1,31 +1,96 @@
+//! # Tools Module: Capabilities, Tool Schemas, and Safe Execution Dispatch
+//!
+//! An agent harness never exposes raw OS syscalls or unchecked execution primitives to an LLM.
+//! Instead, all interactions with the external world are brokered through **Tools** — typed,
+//! schema-validated, capability-governed function boundaries.
+//!
+//! ## Core Architecture:
+//!
+//! ```text
+//! ┌─────────────────────────────────────────────────────────────┐
+//! │                 MODEL DECISION (JSON AST)                   │
+//! │           Decision::CallTool { name, arguments }            │
+//! └──────────────────────────────┬──────────────────────────────┘
+//!                                │
+//!                                ▼
+//! ┌─────────────────────────────────────────────────────────────┐
+//! │                  TOOL REGISTRY VALIDATION                   │
+//! │  1. Registry Lookup: Does this tool name exist?             │
+//! │  2. Capability Allowlist: Does session have permission?     │
+//! │  3. Schema Validation: Do argument types and keys match?   │
+//! └──────────────────────────────┬──────────────────────────────┘
+//!                                │ (Passes All Gates)
+//!                                ▼
+//! ┌─────────────────────────────────────────────────────────────┐
+//! │                      TOOL DISPATCH                          │
+//! │  - computer.read_file()   - computer.edit_file()            │
+//! │  - computer.write_file()  - computer.run_tests()            │
+//! │  - computer.search_text() - plan.update()                   │
+//! └─────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! ## Key Invariants & Principles:
+//! - **Capability-Based Security (Least Privilege)**: A tool cannot execute unless the caller
+//!   specifically holds its associated [`Capability`]. For instance, a read-only code review
+//!   session omits `Capability::WriteFile` and `Capability::EditFile`.
+//! - **Structural Argument Validation**: Before any filesystem or subprocess operation occurs,
+//!   `validate_args` verifies JSON types, required fields, and semantic bounds.
+//! - **Actionable Failure Feedback**: Validation and execution errors return structured [`ToolError`]
+//!   messages that are fed back into the agent's context, allowing it to self-correct invalid arguments
+//!   rather than crashing the harness.
+
 use crate::computer::Computer;
 use crate::plan::{ItemStatus, Plan, PlanItem};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+/// Fine-grained capability tokens governing tool access.
+///
+/// Under the Principle of Least Privilege, an agent session is instantiated with an allowlist
+/// of `HashSet<Capability>`. Attempting to call a tool without its granted capability is
+/// rejected with [`ToolError::CapabilityMissing`] before any effect occurs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Capability {
+    /// Permission to inspect files within workspace bounds.
     ReadFile,
+    /// Permission to create or overwrite files in the workspace.
     WriteFile,
+    /// Permission to search across file contents in the workspace.
     SearchText,
+    /// Permission to invoke allowlisted project test runner (`cargo test`).
     RunTests,
+    /// Permission to perform surgical substring search-and-replace edits.
     EditFile,
+    /// Permission to mutate the multi-step plan checklist.
     UpdatePlan,
+    /// Permission to spawn recursive child sub-agents for isolated subtasks.
     LaunchHarness,
 }
 
+/// Metadata specification defining a tool's contract and argument schema.
+///
+/// These specifications are serialized and embedded directly into the model's system prompt,
+/// teaching the LLM which tools exist, what arguments they accept, and what they accomplish.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolSpec {
+    /// Unique identifier for the tool (e.g. `"read_file"`).
     pub name: String,
+    /// Human- and LLM-readable description of what the tool does and when to call it.
     pub description: String,
+    /// The capability token required to invoke this tool.
     pub required_capability: Capability,
+    /// JSON Schema describing expected parameters and required object properties.
     pub input_schema: serde_json::Value,
 }
 
+/// Domain errors occurring during tool resolution, validation, or execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolError {
+    /// The current session does not hold the required capability token for this tool.
     CapabilityMissing(String),
+    /// The arguments supplied by the model did not conform to the tool's JSON schema.
     InvalidArguments(String),
+    /// The underlying computer boundary or plan engine failed during execution.
     ExecutionFailed(String),
 }
 
@@ -43,6 +108,10 @@ impl std::fmt::Display for ToolError {
 
 impl std::error::Error for ToolError {}
 
+/// Central catalog and dispatch coordinator for all agent tools.
+///
+/// Houses the specifications for all available actions and acts as the gatekeeper
+/// ensuring security capabilities and argument validity prior to execution.
 pub struct ToolRegistry {
     tools: Vec<ToolSpec>,
 }
@@ -54,6 +123,14 @@ impl Default for ToolRegistry {
 }
 
 impl ToolRegistry {
+    /// Initializes the default tool registry populated with standard harness capabilities:
+    /// - `read_file`: Line-bounded file inspection.
+    /// - `write_file`: File creation and atomic overwrite.
+    /// - `search_text`: Grep-like recursive text search.
+    /// - `run_tests`: Sandboxed test runner execution.
+    /// - `edit_file`: Safe, surgical single-match string substitution.
+    /// - `update_plan`: Multi-step checklist state tracking.
+    /// - `launch_harness`: Recursive sub-agent delegation.
     pub fn new() -> Self {
         let tools = vec![
             ToolSpec {
@@ -163,14 +240,22 @@ impl ToolRegistry {
         Self { tools }
     }
 
+    /// Access the registered tool specifications.
     pub fn specs(&self) -> &[ToolSpec] {
         &self.tools
     }
 
+    /// Find a tool specification by its unique name.
     pub fn lookup(&self, name: &str) -> Option<&ToolSpec> {
         self.tools.iter().find(|t| t.name == name)
     }
 
+    /// Validates raw JSON arguments against the tool's specification.
+    ///
+    /// Checks:
+    /// 1. Arguments payload is a JSON object.
+    /// 2. All mandatory fields declared in `"required"` exist.
+    /// 3. Types for critical keys (strings, numbers, arrays) match expected schemas.
     pub fn validate_args(
         &self,
         spec: &ToolSpec,
@@ -182,6 +267,7 @@ impl ToolRegistry {
             ));
         }
 
+        // Validate presence of all required fields
         if let Some(req) = spec.input_schema.get("required").and_then(|r| r.as_array()) {
             for field in req {
                 if let Some(field_name) = field.as_str() {
@@ -194,6 +280,7 @@ impl ToolRegistry {
             }
         }
 
+        // Semantic type validation per tool specification
         match spec.name.as_str() {
             "read_file" => {
                 if let Some(p) = args.get("path") {
@@ -243,6 +330,9 @@ impl ToolRegistry {
         Ok(())
     }
 
+    /// Dispatches a tool execution request without persisting or modifying plan state.
+    ///
+    /// Convenience wrapper around [`Self::dispatch_with_plan`].
     pub fn dispatch<C: Computer>(
         &self,
         name: &str,
@@ -254,6 +344,14 @@ impl ToolRegistry {
         self.dispatch_with_plan(name, args, granted_capabilities, computer, &mut dummy_plan)
     }
 
+    /// Dispatches a tool execution through all security and validation gates.
+    ///
+    /// ## Execution Flow:
+    /// 1. Look up tool by name in the registry.
+    /// 2. Verify that `granted_capabilities` contains `spec.required_capability`.
+    /// 3. Validate arguments against `spec.input_schema`.
+    /// 4. Execute operation against the `computer` or mutate `plan`.
+    /// 5. Return formatted string output on success, or [`ToolError`] on failure.
     pub fn dispatch_with_plan<C: Computer>(
         &self,
         name: &str,
@@ -262,6 +360,7 @@ impl ToolRegistry {
         computer: &C,
         plan: &mut Option<Plan>,
     ) -> Result<String, ToolError> {
+        // Gate 1: Tool must exist
         let spec = match self.lookup(name) {
             Some(s) => s,
             None => {
@@ -271,12 +370,15 @@ impl ToolRegistry {
             }
         };
 
+        // Gate 2: Capability authorization check
         if !granted_capabilities.contains(&spec.required_capability) {
             return Err(ToolError::CapabilityMissing(name.to_string()));
         }
 
+        // Gate 3: Schema and argument type validation
         self.validate_args(spec, args)?;
 
+        // Gate 4: Execution dispatch
         match name {
             "read_file" => {
                 let path = args["path"].as_str().unwrap();

@@ -1,3 +1,26 @@
+//! # Main CLI Module: Command-Line Interface and Educational Demonstrations
+//!
+//! Serves as the primary entry point for the `mini-harness` application.
+//! It bridges the educational curriculum across the 4 sessions into interactive,
+//! executable command-line workflows.
+//!
+//! ## Subcommands:
+//!
+//! - `mini-harness demo [1|2|3|4]`:
+//!   Runs an interactive walkthrough of the specific session concepts:
+//!   - **Session 1**: The Core Loop (Sense ──> Think ──> Act), Inversion of Control, and Stopping Rules.
+//!   - **Session 2**: The Action Boundary, `LocalComputer` sandboxing, and `Capability` allowlists.
+//!   - **Session 3**: State & Context, JSONL append-only persistence, and deterministic replay fold.
+//!   - **Session 4**: Long Work & Proof, structured plan checklists, and evidence-based verification gates.
+//!
+//!   *(Note: Add `--live` to any demo to use real OpenRouter LLM inference instead of scripted FakeModel).*
+//!
+//! - `mini-harness run "<task>"`:
+//!   Launches a live autonomous coding agent against a target workspace directory using OpenRouter.
+//!
+//! - `mini-harness eval`:
+//!   Executes the 10-task quantitative benchmark suite and outputs a formatted pass/fail report card.
+
 use clap::{Parser, Subcommand};
 use mini_harness::computer::{Computer, LocalComputer};
 use mini_harness::context::ContextConfig;
@@ -11,6 +34,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use tempfile::tempdir;
 
+/// Command-line argument schema for the mini-harness executable.
 #[derive(Parser, Debug)]
 #[command(name = "mini-harness")]
 #[command(about = "A minimal modern agentic harness for educational and practical understanding", long_about = None)]
@@ -19,6 +43,7 @@ struct Cli {
     command: Option<Commands>,
 }
 
+/// Available CLI operations.
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run a pedagogical demonstration for a specific session (1, 2, 3, or 4)
@@ -90,6 +115,7 @@ fn main() {
     }
 }
 
+/// Helper function to construct either a live [`OpenRouterModel`] or offline [`FakeModel`].
 fn get_model(live: bool, model_override: Option<String>, default_decisions: Vec<Decision>) -> Box<dyn Model> {
     if live {
         match OpenRouterModel::from_env(model_override) {
@@ -109,6 +135,12 @@ fn get_model(live: bool, model_override: Option<String>, default_decisions: Vec<
     }
 }
 
+/// Demonstrates Session 1: The Core Loop and Inversion of Control.
+///
+/// Features:
+/// - Step budget enforcement.
+/// - Tool execution via pure closure dispatch.
+/// - Trajectory tracing.
 fn run_demo_1(live: bool, model_override: Option<String>) {
     println!("=== Mini-Harness: Session 1 Demo (The Loop) ===");
     let mut session = Session::new(
@@ -160,6 +192,11 @@ fn run_demo_1(live: bool, model_override: Option<String>) {
     println!("\nSession 1 demo completed successfully!\n");
 }
 
+/// Demonstrates Session 2: The Action Boundary & Capability Sandboxing.
+///
+/// Features:
+/// - `LocalComputer` sandbox isolating filesystem operations.
+/// - Principle of Least Privilege: `read_file` is granted; `run_tests` is denied by policy.
 fn run_demo_2(live: bool, model_override: Option<String>) {
     println!("=== Mini-Harness: Session 2 Demo (The Action Boundary) ===");
     let temp_workspace = tempdir().expect("Failed to create tempdir");
@@ -172,7 +209,7 @@ fn run_demo_2(live: bool, model_override: Option<String>) {
     let registry = ToolRegistry::new();
     let mut granted_caps = HashSet::new();
     granted_caps.insert(Capability::ReadFile);
-    // RunTests is NOT granted to demonstrate policy denial
+    // Note: RunTests is intentionally NOT granted to demonstrate policy denial!
 
     let mut session = Session::new("sess-2", "Check server port in app.rs", 4);
     let scripted = vec![
@@ -217,6 +254,11 @@ fn run_demo_2(live: bool, model_override: Option<String>) {
     println!("\nSession 2 demo completed successfully!\n");
 }
 
+/// Demonstrates Session 3: State, Context & Event Sourcing.
+///
+/// Features:
+/// - Durable JSONL logging of all session events.
+/// - Deterministic replay fold (`replay_session`) verifying 100% state reconstruction fidelity.
 fn run_demo_3(live: bool, model_override: Option<String>) {
     println!("=== Mini-Harness: Session 3 Demo (State & Context) ===");
     let temp_dir = tempdir().expect("Failed to create tempdir");
@@ -261,6 +303,12 @@ fn run_demo_3(live: bool, model_override: Option<String>) {
     println!("Session 3 demo completed successfully with 100% replay fidelity!\n");
 }
 
+/// Demonstrates Session 4: Long Work, Checklists, and Acceptance Verification.
+///
+/// Features:
+/// - Plan checklist creation and progression.
+/// - "Proof over Prose": Premature `Decision::Final` is rejected by verification check.
+/// - Agent performs surgical edit and succeeds upon re-verification.
 fn run_demo_4(live: bool, model_override: Option<String>) {
     println!("=== Mini-Harness: Session 4 Demo (Long Work & Proof) ===");
     let temp_dir = tempdir().expect("Failed to create tempdir");
@@ -349,6 +397,7 @@ fn run_demo_4(live: bool, model_override: Option<String>) {
     println!("\nSession 4 demo completed successfully!\n");
 }
 
+/// Executes a live autonomous coding task against a workspace using OpenRouter.
 fn run_live_task(
     task_prompt: &str,
     workspace_dir: Option<PathBuf>,

@@ -1,3 +1,10 @@
+//! # Session 4 Test Suite: Long-Horizon Work, Proof Verification, and Benchmark Suite
+//!
+//! Verifies the long-horizon discipline and verification mechanics established in Session 4:
+//! - "Proof over Prose": Evidence-based completion gates rejecting premature victory declarations.
+//! - Surgical file editing invariants (existence and uniqueness).
+//! - 100% pass rate across the full 10-task quantitative benchmark evaluation battery.
+
 use mini_harness::computer::{Computer, LocalComputer};
 use mini_harness::context::ContextConfig;
 use mini_harness::controller::run_with_verification;
@@ -9,6 +16,9 @@ use mini_harness::types::{AcceptanceCriteria, Decision, RunStatus, Session};
 use std::collections::HashSet;
 use tempfile::tempdir;
 
+/// Verifies "Proof over Prose": when a model prematurely proposes `Decision::Final`
+/// before meeting acceptance criteria, the verification gate intercepts and rejects completion.
+/// The model is forced to perform the required action (`edit_file`) before termination is permitted.
 #[test]
 fn test_evidence_based_completion_rejects_unverified_final() {
     let dir = tempdir().unwrap();
@@ -27,9 +37,9 @@ fn test_evidence_based_completion_rejects_unverified_final() {
         },
     );
 
-    // Turn 1: Model prematurely claims it is done without making the change
-    // Turn 2: Model edits the file
-    // Turn 3: Model claims Final again
+    // Turn 1: Model prematurely claims it is done without making the change -> REJECTED!
+    // Turn 2: Model applies the requested surgical edit
+    // Turn 3: Model claims Final again -> ACCEPTED!
     let decisions = vec![
         Decision::Final {
             text: "All done, everything is healthy!".to_string(),
@@ -62,7 +72,7 @@ fn test_evidence_based_completion_rejects_unverified_final() {
     assert_eq!(status, RunStatus::Completed);
     assert_eq!(session.turns.len(), 3);
 
-    // Turn 1 should record rejection
+    // Turn 1 should record rejection evidence
     assert!(session.turns[0]
         .observation
         .as_ref()
@@ -74,6 +84,8 @@ fn test_evidence_based_completion_rejects_unverified_final() {
     assert_eq!(content.trim(), "HEALTHY = True");
 }
 
+/// Verifies that surgical editing fails safely with an informative error
+/// if the target substring does not exist in the destination file.
 #[test]
 fn test_edit_file_rejects_missing_target() {
     let dir = tempdir().unwrap();
@@ -86,6 +98,7 @@ fn test_edit_file_rejects_missing_target() {
     assert!(err.to_string().contains("not found in 'code.rs'"));
 }
 
+/// Executes the complete 10-task benchmark suite and asserts 100% pass rate (10/10).
 #[test]
 fn test_10_task_benchmark_evaluation_suite() {
     let report = run_evaluation();

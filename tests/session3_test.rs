@@ -1,3 +1,11 @@
+//! # Session 3 Test Suite: State, Persistence, and Event Sourcing
+//!
+//! Verifies the durable state and replay mechanics established in Session 3:
+//! - Append-only JSONL event logging with immediate flushing.
+//! - Event-sourcing deterministic fold: $\text{Session} = \mathrm{fold}(\text{Events})$.
+//! - Failure budget enforcement halting runs on excessive tool errors.
+//! - Crash recovery and resumption: recovering session state mid-flight and continuing to completion.
+
 use mini_harness::context::ContextConfig;
 use mini_harness::controller::run_with_store;
 use mini_harness::model::FakeModel;
@@ -6,6 +14,8 @@ use mini_harness::tools::ToolRegistry;
 use mini_harness::types::{Budget, Decision, Event, EventKind, RunStatus, Session};
 use tempfile::tempdir;
 
+/// Verifies that serializing an execution trajectory into JSONL events on disk
+/// and replaying them with `replay_session` reconstructs an identical `Session` state.
 #[test]
 fn test_jsonl_append_and_replay_identity() {
     let dir = tempdir().unwrap();
@@ -51,7 +61,7 @@ fn test_jsonl_append_and_replay_identity() {
     let stored_events = JsonlStore::read_events(&log_path).unwrap();
     assert!(!stored_events.is_empty());
 
-    // Replay session from disk events
+    // Replay session from disk events (deterministic fold)
     let replayed = replay_session(&stored_events).unwrap();
 
     assert_eq!(replayed.task, session.task);
@@ -62,6 +72,8 @@ fn test_jsonl_append_and_replay_identity() {
     assert_eq!(replayed.turns[1].decision, session.turns[1].decision);
 }
 
+/// Verifies that consecutive tool execution failures increment the failure budget
+/// and cleanly halt the loop with `RunStatus::BudgetExhausted` when the threshold is hit.
 #[test]
 fn test_budget_exhaustion_on_excessive_failures() {
     let dir = tempdir().unwrap();
@@ -106,6 +118,9 @@ fn test_budget_exhaustion_on_excessive_failures() {
     assert_eq!(session.budget.failure_count, 2);
 }
 
+/// Verifies crash recovery and session resumption:
+/// Simulates an interrupted session by reading an on-disk event stream, folding it into
+/// active state, and continuing execution to a clean finish without duplicating steps.
 #[test]
 fn test_interrupted_session_resumption() {
     let dir = tempdir().unwrap();

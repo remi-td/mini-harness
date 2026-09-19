@@ -1,9 +1,67 @@
+//! # Controller Module: Execution Loops, Verification Gates, and Dual Latency Measurement
+//!
+//! The Controller is the operational heartbeat of the agent harness. It implements the
+//! **Sense ──> Think ──> Act ──> Observe** feedback loop, coordinating between the Model,
+//! the Computer boundary, the Tool Registry, the Event Store, and Acceptance Verification.
+//!
+//! ## Three Progressive Loop Implementations:
+//!
+//! 1. [`run`]: **Session 1 Minimal Loop**
+//!    - Pure Inversion of Control.
+//!    - Interacts with a model and an arbitrary closure `FnMut(name, args)`.
+//!    - Demonstrates self-correction on syntax errors and budget termination.
+//!
+//! 2. [`run_with_store`]: **Session 1 & 2 Durability Loop**
+//!    - Introduces append-only [`JsonlStore`] logging.
+//!    - Emits immutable [`Event`] records on every decision and tool execution.
+//!    - Enables crash resumption and post-mortem auditability.
+//!
+//! 3. [`run_with_verification`]: **Session 4 Production Controller**
+//!    - Full capability-based tool dispatch with plan tracking.
+//!    - **Dual Latency Instrumentation**: Decouples model inference time from tool execution time.
+//!    - **Evidence-Based Completion Gates ("Proof over Prose")**: Intercepts `Decision::Final`
+//!      and physically tests acceptance criteria before permitting termination.
+//!
+//! ```text
+//! ┌──────────────────────────────────────────────────────────────────┐
+//! │                   CONTROLLER VERIFICATION GATE                   │
+//! └──────────────────────────────────┬───────────────────────────────┘
+//!                                    │
+//!                      Model emits Decision::Final
+//!                                    │
+//!                                    ▼
+//!                     ┌─────────────────────────────┐
+//!                     │  Check AcceptanceCriteria?  │
+//!                     └──────────────┬──────────────┘
+//!                                    │
+//!                  ┌─────────────────┴─────────────────┐
+//!                  │                                   │
+//!               PASSED                              FAILED
+//!                  │                                   │
+//!                  ▼                                   ▼
+//!     ┌────────────────────────┐         ┌───────────────────────────┐
+//!     │  RunStatus::Completed  │         │  Reject Completion!       │
+//!     │  Session Terminates    │         │  Feed failure back to LLM │
+//!     └────────────────────────┘         │  Agent continues working  │
+//!                                        └───────────────────────────┘
+//! ```
+
+use crate::computer::Computer;
 use crate::context::{build_context, ContextConfig};
 use crate::model::{Model, ModelError};
 use crate::store::JsonlStore;
-use crate::tools::ToolSpec;
-use crate::types::{Decision, Event, EventKind, RunStatus, Session, Turn};
+use crate::tools::{Capability, ToolRegistry, ToolSpec};
+use crate::types::{AcceptanceCriteria, Decision, Event, EventKind, RunStatus, Session, Turn};
+use std::collections::HashSet;
 
+/// Minimal Inversion of Control execution loop (Session 1).
+///
+/// Runs the agent loop in memory using an arbitrary tool execution closure.
+///
+/// ## Features:
+/// - Enforces step count and consecutive failure budgets.
+/// - Catches syntax and HTTP errors and feeds them back as observations,
+///   enabling the model to self-correct invalid JSON.
 pub fn run<M, F>(session: &mut Session, model: &mut M, mut execute_tool: F) -> RunStatus
 where
     M: Model,
@@ -13,17 +71,20 @@ where
     let ctx_cfg = ContextConfig::default();
 
     while session.status == RunStatus::Running {
+        // Step 1: Stopping rule check - have we reached budget exhaustion?
         if session.budget.is_exhausted() {
             session.status = RunStatus::BudgetExhausted;
             return session.status;
         }
 
+        // Step 2: Prompt compilation
         let prompt = build_context(session, &empty_tools, &ctx_cfg);
         let decision_res = model.complete(&prompt);
 
         session.budget.increment_step();
         let step = session.budget.current_step;
 
+        // Step 3: Action dispatch & error feedback
         match decision_res {
             Ok(Decision::Final { text }) => {
                 session.turns.push(Turn {
@@ -53,6 +114,7 @@ where
                 });
             }
             Err(ModelError::MalformedOutput(raw)) => {
+                // Self-correction mechanism: report raw invalid JSON to LLM
                 session.budget.record_failure();
                 let err_obs = format!("Syntax error: invalid JSON. Detail: {raw}");
                 session.turns.push(Turn {
@@ -87,6 +149,10 @@ where
     session.status
 }
 
+/// Execution loop augmented with append-only [`JsonlStore`] event logging (Session 1 & 2).
+///
+/// Guarantees durability and crash recoverability by committing every model decision
+/// and tool execution result to disk as an [`Event`] immediately upon occurrence.
 pub fn run_with_store<M, F>(
     session: &mut Session,
     model: &mut M,
@@ -263,15 +329,30 @@ where
     session.status
 }
 
-use crate::computer::Computer;
-use crate::tools::Capability;
-use crate::types::AcceptanceCriteria;
-use std::collections::HashSet;
-
+/// Production controller loop featuring evidence-based verification gates and dual latency instrumentation (Session 4).
+///
+/// ## Key Architectural Mechanisms:
+///
+/// 1. **Evidence-Based Completion Gates ("Proof over Prose")**:
+///    LLMs are prone to hallucinating task completion: declaring "Done!" while code fails
+///    to compile or tests are broken. When the model emits [`Decision::Final`], this controller
+///    intercepts the decision and physically checks [`AcceptanceCriteria`]:
+///    - If criteria pass: completion is accepted and session terminates with [`RunStatus::Completed`].
+///    - If criteria fail: completion is **rejected**. An actionable failure message is recorded
+///      and fed back to the model as an observation, forcing it to continue working until tests pass.
+///
+/// 2. **Dual Latency Instrumentation**:
+///    Separately tracks model inference duration (`model_duration`) and environment tool execution
+///    duration (`tool_duration`). This prevents diagnostic ambiguity between remote API throttling
+///    and slow local filesystem/test operations.
+///
+/// 3. **Plan State Synchronization**:
+///    Passes `&mut session.plan` into the tool registry so that tools like `update_plan` immediately
+///    update the active checklist in memory and prompt context.
 pub fn run_with_verification<M, C>(
     session: &mut Session,
     model: &mut M,
-    registry: &crate::tools::ToolRegistry,
+    registry: &ToolRegistry,
     context_cfg: &ContextConfig,
     store: &mut JsonlStore,
     computer: &C,
@@ -281,6 +362,7 @@ where
     M: Model,
     C: Computer,
 {
+    // Record initial Task declaration event if not already written
     if session.turns.is_empty() && !session.events.is_empty() {
         if let Some(task_event) = session.events.first() {
             if task_event.kind == EventKind::Task {
@@ -290,6 +372,7 @@ where
     }
 
     while session.status == RunStatus::Running {
+        // Gate 1: Budget and stopping rule evaluation
         if session.budget.is_exhausted() {
             session.status = RunStatus::BudgetExhausted;
             let _ = store.append(&Event {
@@ -302,6 +385,8 @@ where
         }
 
         println!("  [Turn {}] Requesting model decision...", session.budget.current_step + 1);
+
+        // Latency Measurement 1: Model Completion Latency
         let model_start = std::time::Instant::now();
         let prompt = build_context(session, registry.specs(), context_cfg);
         let decision_res = model.complete(&prompt);
@@ -316,7 +401,8 @@ where
                     "  [Turn {step}] Model completed in {:.2}s -> Proposed Final Answer.",
                     model_duration.as_secs_f64()
                 );
-                // 1. Evidence-based verification check
+
+                // Gate 2: Acceptance Criteria Verification ("Proof over Prose")
                 let verification_result = match &session.acceptance_criteria {
                     AcceptanceCriteria::None => Ok(()),
                     AcceptanceCriteria::FileContains { path, expected } => {
@@ -352,7 +438,7 @@ where
 
                 match verification_result {
                     Ok(()) => {
-                        // Verification passed: accept final answer
+                        // Verification passed: accept final answer and terminate
                         let now_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64)
@@ -418,9 +504,9 @@ where
                     model_duration.as_secs_f64()
                 );
                 let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
                 let call_event = Event {
                     id: session.events.len() as u64 + 1,
                     timestamp_ms: now_ms,
@@ -434,6 +520,7 @@ where
                 let name = name.clone();
                 let arguments = arguments.clone();
 
+                // Latency Measurement 2: Environment Tool Execution Latency
                 let tool_start = std::time::Instant::now();
                 let (observation, is_error) = match registry.dispatch_with_plan(
                     &name,

@@ -1,7 +1,17 @@
+//! # Session 1 Test Suite: The Core Loop and Inversion of Control
+//!
+//! Verifies the foundational mechanics established in Session 1:
+//! - Autonomous turn execution under Inversion of Control.
+//! - Deterministic budget termination stopping rules.
+//! - Self-correcting recovery from malformed/non-JSON LLM responses.
+//! - 3-stage robust JSON decision parsing and markdown fence stripping.
+
 use mini_harness::controller::run;
 use mini_harness::model::FakeModel;
 use mini_harness::types::{Decision, RunStatus, Session};
 
+/// Verifies that the controller loop drives multi-turn execution, passes observations
+/// back to the model, and halts with `RunStatus::Completed` when `Decision::Final` is received.
 #[test]
 fn test_controller_drives_turns_and_reaches_completion() {
     let mut session = Session::new("test-1", "Inspect service status", 4);
@@ -41,11 +51,13 @@ fn test_controller_drives_turns_and_reaches_completion() {
     }
 }
 
+/// Verifies that budget limits stop runaway execution loops deterministically,
+/// setting status to `RunStatus::BudgetExhausted`.
 #[test]
 fn test_budget_exhaustion_stops_run() {
     let mut session = Session::new("test-budget", "Infinite loop task", 2);
 
-    // Model wants to call tool 5 times, but budget is 2 steps
+    // Model wants to call tool 5 times, but budget is restricted to 2 steps
     let decisions = vec![
         Decision::ToolCall {
             call_id: "c1".to_string(),
@@ -72,12 +84,14 @@ fn test_budget_exhaustion_stops_run() {
     assert_eq!(session.turns.len(), 2);
 }
 
+/// Verifies that when a model produces invalid, non-JSON text, the harness does not crash.
+/// Instead, it records syntax error feedback and allows the model to self-correct on the next turn.
 #[test]
 fn test_malformed_json_recovery_without_crashing() {
     let mut session = Session::new("test-malformed", "Fix bad json", 3);
 
-    // 1st output: malformed JSON text
-    // 2nd output: valid final answer
+    // 1st output: malformed raw text
+    // 2nd output: valid JSON final answer
     let raw_outputs = vec![
         "THIS IS NOT VALID JSON AT ALL!!!",
         r#"{"type":"final","text":"Recovered from malformed output"}"#,
@@ -95,6 +109,8 @@ fn test_malformed_json_recovery_without_crashing() {
     assert!(matches!(session.turns[1].decision, Decision::Final { .. }));
 }
 
+/// Verifies Stage 2 extraction: stripping markdown code fences (```json ... ```)
+/// and extracting embedded JSON payloads.
 #[test]
 fn test_parse_decision_strips_markdown_fences() {
     let raw_fenced = "Here is my decision:\n```json\n{\"type\":\"final\",\"text\":\"fenced answer\"}\n```\nHope that helps!";
@@ -107,6 +123,10 @@ fn test_parse_decision_strips_markdown_fences() {
     );
 }
 
+/// Verifies Stage 3 normalization: accommodating varied LLM formats:
+/// 1. Implicit tool call without explicit `"type": "tool_call"`.
+/// 2. OpenAI function-calling schema (`"tool_calls": [...]`).
+/// 3. Implicit final answer with `"content": "..."`.
 #[test]
 fn test_parse_decision_normalizes_flexible_llm_schemas() {
     // 1. Implicit tool_call omitting "type": "tool_call"

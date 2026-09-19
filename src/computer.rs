@@ -1,12 +1,64 @@
+//! # Computer Module: Sandboxing, Path Safety, and Controlled Environment Effects
+//!
+//! In an agent harness, the model is an untrusted planner that emits text requests.
+//! If those text requests are executed directly against the operating system (for example, via
+//! `sh -c "$cmd"` or unrestricted filesystem APIs), catastrophic failure modes emerge:
+//!
+//! 1. **Path Escape / Directory Traversal**: `../../etc/passwd` or absolute paths reading or
+//!    overwriting system files outside the workspace.
+//! 2. **Arbitrary Command Injection**: Executing shell scripts containing destructive commands
+//!    (`rm -rf /`), network calls exfiltrating secrets, or long-running background processes.
+//! 3. **Context Window Blowout**: Commands that output megabytes of logs (like a verbose build
+//!    or infinite loop) flood the prompt context, exhausting token budgets and inducing amnesia.
+//! 4. **Destructive File Rewrites**: Rewriting entire source files from scratch frequently drops
+//!    unrelated functions, introduces syntax bugs, or silently deletes critical code.
+//!
+//! The [`Computer`] abstraction solves this by creating a hardened, deterministic capability boundary:
+//!
+//! ```text
+//! ┌─────────────────────────────────────────────────────────────┐
+//! │                       MODEL DECISION                        │
+//! │             {"name": "write_file", "path": ...}             │
+//! └──────────────────────────────┬──────────────────────────────┘
+//!                                │
+//!                                ▼
+//! ┌─────────────────────────────────────────────────────────────┐
+//! │                 TOOL REGISTRY / DISPATCH                    │
+//! └──────────────────────────────┬──────────────────────────────┘
+//!                                │
+//!                                ▼
+//! ┌─────────────────────────────────────────────────────────────┐
+//! │                   COMPUTER TRAIT BOUNDARY                   │
+//! │  - safe_resolve(): Path canonicalization & escape checks   │
+//! │  - bound_output(): Max byte & line quotas (UTF-8 safe)      │
+//! │  - edit_file(): Single-match unique substring substitution  │
+//! │  - run_tests(): Allowlisted 'cargo test' runner only        │
+//! └──────────────────────────────┬──────────────────────────────┘
+//!                                │
+//!                                ▼
+//! ┌─────────────────────────────────────────────────────────────┐
+//! │                 OPERATING SYSTEM / DISK                     │
+//! │                (Restricted to Workspace)                    │
+//! └─────────────────────────────────────────────────────────────┘
+//! ```
+
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+/// Domain errors produced when interacting with the computer boundary.
+///
+/// Every error variant maps to an actionable failure mode that can be reported
+/// back to the model during the loop, allowing self-correction without panicking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComputerError {
+    /// Attempted to access or mutate a path outside the workspace boundary.
     PathEscape(String),
+    /// Target file or directory does not exist.
     FileNotFound(String),
+    /// Model attempted to execute a command or argument disallowed by policy.
     CommandDisallowed(String),
+    /// Low-level filesystem or process I/O failure.
     Io(String),
 }
 
@@ -27,15 +79,29 @@ impl std::fmt::Display for ComputerError {
 
 impl std::error::Error for ComputerError {}
 
+/// Bounded standard execution output from running a process in the sandbox.
+///
+/// Prevents large stdout/stderr streams from blowing out LLM token context limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
+    /// OS process exit code (0 indicates success).
     pub exit_code: i32,
+    /// Standard output, bounded to max byte/line limits.
     pub stdout: String,
+    /// Standard error, bounded to max byte/line limits.
     pub stderr: String,
+    /// Flag indicating whether either stream was truncated due to quota limits.
     pub truncated: bool,
 }
 
+/// The abstraction representing the target environment where the agent acts.
+///
+/// Decoupling the computer behind a trait allows:
+/// 1. Mocking out filesystem and OS operations in unit tests without disk access.
+/// 2. Implementing remote execution backends (Docker containers, SSH nodes, WebAssembly).
+/// 3. Enforcing security invariants uniformly before touching disk.
 pub trait Computer {
+    /// Read the contents of a file within the workspace, optionally bounded by line ranges.
     fn read_file(
         &self,
         path: &str,
@@ -43,17 +109,28 @@ pub trait Computer {
         end_line: Option<usize>,
     ) -> Result<String, ComputerError>;
 
+    /// Recursively search text inside files within the workspace or a subpath.
     fn search_text(&self, query: &str, subpath: Option<&str>) -> Result<String, ComputerError>;
 
+    /// Execute the project's test suite via an allowlisted test runner (`cargo test`).
     fn run_tests(&self, target: Option<&str>) -> Result<CommandOutput, ComputerError>;
 
+    /// Create or overwrite a file within the workspace.
     fn write_file(&self, path: &str, content: &str) -> Result<(), ComputerError>;
 
+    /// Perform a localized, surgical replacement of `target` with `replacement` in a file.
+    ///
+    /// Fails if `target` is not found, or appears more than once (ambiguous edit).
     fn edit_file(&self, path: &str, target: &str, replacement: &str) -> Result<String, ComputerError>;
 
+    /// Return the canonical root directory of the sandbox.
     fn root(&self) -> &Path;
 }
 
+/// A local filesystem and subprocess implementation of [`Computer`].
+///
+/// Restricts all operations strictly within a canonical `root` directory,
+/// rejecting any attempts at directory traversal or arbitrary command execution.
 pub struct LocalComputer {
     root: PathBuf,
     max_output_bytes: usize,
@@ -61,6 +138,8 @@ pub struct LocalComputer {
 }
 
 impl LocalComputer {
+    /// Create a new `LocalComputer` anchored at `root` with standard default quotas
+    /// (4096 bytes, 100 lines max output per command).
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root)?;
@@ -72,6 +151,7 @@ impl LocalComputer {
         })
     }
 
+    /// Create a new `LocalComputer` with custom output quota limits.
     pub fn with_limits(root: impl Into<PathBuf>, max_bytes: usize, max_lines: usize) -> std::io::Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root)?;
@@ -83,8 +163,15 @@ impl LocalComputer {
         })
     }
 
-    /// Resolves and validates that the path is strictly inside the workspace root.
-    /// Traversal attacks like `../../etc/passwd` or `/etc/passwd` are rejected.
+    /// Resolves and validates that a given path is strictly inside the workspace root.
+    ///
+    /// ## Defense In Depth:
+    /// 1. **Component Inspection**: Explicitly rejects any path component matching `..` (ParentDir).
+    /// 2. **Prefix Verification**: Rejects absolute paths that do not start with `root`.
+    /// 3. **Canonicalization**: Resolves symlinks for existing files/directories and ensures the
+    ///    canonical physical target resides inside `root`.
+    /// 4. **New File Parent Verification**: If creating a new file, validates that its parent
+    ///    directory exists and is inside `root`.
     pub fn safe_resolve(&self, relative: &str) -> Result<PathBuf, ComputerError> {
         let path = Path::new(relative);
 
@@ -93,7 +180,7 @@ impl LocalComputer {
             return Err(ComputerError::PathEscape(relative.to_string()));
         }
 
-        // Check for parent directory components (..)
+        // Check for parent directory components (..) to block relative traversal
         for component in path.components() {
             if component == Component::ParentDir {
                 return Err(ComputerError::PathEscape(relative.to_string()));
@@ -106,7 +193,7 @@ impl LocalComputer {
             self.root.join(path)
         };
 
-        // If file exists, check its canonical path
+        // If file exists, check its canonical path (resolves symlinks)
         if full_path.exists() {
             let canonical = full_path
                 .canonicalize()
@@ -116,7 +203,7 @@ impl LocalComputer {
             }
             Ok(canonical)
         } else {
-            // For new files, verify parent directory
+            // For new files that don't exist yet, verify the parent directory
             if let Some(parent) = full_path.parent() {
                 if parent.exists() {
                     let canonical_parent = parent
@@ -132,10 +219,14 @@ impl LocalComputer {
     }
 
     /// Bound string to max lines and max bytes to prevent context window blowout.
+    ///
+    /// Respects UTF-8 character boundaries when truncating byte slices so we never
+    /// produce invalid or corrupted multi-byte characters.
     fn bound_output(&self, text: &str) -> (String, bool) {
         let mut truncated = false;
         let lines: Vec<&str> = text.lines().collect();
 
+        // 1. Enforce line limit
         let bounded_lines = if lines.len() > self.max_output_lines {
             truncated = true;
             &lines[..self.max_output_lines]
@@ -144,8 +235,11 @@ impl LocalComputer {
         };
 
         let joined = bounded_lines.join("\n");
+
+        // 2. Enforce byte limit on the joined result
         if joined.len() > self.max_output_bytes {
             let mut end = self.max_output_bytes;
+            // Backtrack to nearest valid UTF-8 character boundary
             while end > 0 && !joined.is_char_boundary(end) {
                 end -= 1;
             }
@@ -159,6 +253,10 @@ impl LocalComputer {
 }
 
 impl Computer for LocalComputer {
+    /// Reads a file within the sandbox, supporting 1-indexed start and end line ranges.
+    ///
+    /// Line slicing allows the agent to inspect specific functions or diff regions
+    /// without loading thousands of lines of code into its context window.
     fn read_file(
         &self,
         path: &str,
@@ -173,6 +271,7 @@ impl Computer for LocalComputer {
         let content = fs::read_to_string(&resolved).map_err(|e| ComputerError::Io(e.to_string()))?;
         let lines: Vec<&str> = content.lines().collect();
 
+        // Convert 1-indexed human line numbers to 0-indexed slice bounds
         let start = start_line.unwrap_or(1).saturating_sub(1);
         let end = end_line.unwrap_or(lines.len()).min(lines.len());
 
@@ -185,6 +284,10 @@ impl Computer for LocalComputer {
         Ok(bounded)
     }
 
+    /// Recursively searches for a substring across files in the workspace.
+    ///
+    /// Formats results as `relative_path:line_number: content` matching standard grep output.
+    /// Halts early once output line limits are reached to conserve resources.
     fn search_text(&self, query: &str, subpath: Option<&str>) -> Result<String, ComputerError> {
         let search_dir = match subpath {
             Some(p) => self.safe_resolve(p)?,
@@ -200,6 +303,7 @@ impl Computer for LocalComputer {
         let mut matches = Vec::new();
         let mut queue = vec![search_dir];
 
+        // Breadth-first traversal of directory tree
         while let Some(current) = queue.pop() {
             if let Ok(entries) = fs::read_dir(current) {
                 for entry in entries.flatten() {
@@ -235,14 +339,19 @@ impl Computer for LocalComputer {
         }
     }
 
+    /// Executes the test runner in the workspace root.
+    ///
+    /// ## Sandboxing Invariant:
+    /// Never invokes an arbitrary shell (`sh -c "$cmd"`).
+    /// Instead, directly invokes `cargo test` and sanitizes the optional target filter
+    /// to disallow shell operators (`;`, `&`, `|`, `-`).
     fn run_tests(&self, target: Option<&str>) -> Result<CommandOutput, ComputerError> {
-        // Enforce deterministic allowlisted test execution - never an arbitrary shell command!
         let mut cmd = Command::new("cargo");
         cmd.arg("test");
         cmd.current_dir(&self.root);
 
         if let Some(t) = target {
-            // Sanitize target to ensure it is not an injected shell argument
+            // Sanitize target to ensure it is not an injected shell command or flag argument
             if t.contains(';') || t.contains('&') || t.contains('|') || t.starts_with('-') {
                 return Err(ComputerError::CommandDisallowed(format!(
                     "Disallowed test target: {t}"
@@ -267,6 +376,7 @@ impl Computer for LocalComputer {
         })
     }
 
+    /// Writes raw content to a file, creating any required parent directories automatically.
     fn write_file(&self, path: &str, content: &str) -> Result<(), ComputerError> {
         let resolved = self.safe_resolve(path)?;
         if let Some(parent) = resolved.parent() {
@@ -276,6 +386,16 @@ impl Computer for LocalComputer {
         Ok(())
     }
 
+    /// Performs surgical file editing by searching for a unique target string and replacing it.
+    ///
+    /// ## Why Surgical Editing?
+    /// Full file rewrites in LLMs are notoriously error-prone: models frequently drop functions,
+    /// truncate code with `// ... rest of code unchanged ...`, or fail on large files.
+    ///
+    /// ## Invariants:
+    /// - **Existence**: The target substring must exist in the file.
+    /// - **Uniqueness**: The target substring must appear exactly once. If it appears multiple times,
+    ///   the edit is rejected as ambiguous, forcing the model to provide more context.
     fn edit_file(&self, path: &str, target: &str, replacement: &str) -> Result<String, ComputerError> {
         let resolved = self.safe_resolve(path)?;
         if !resolved.exists() || !resolved.is_file() {

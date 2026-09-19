@@ -1,8 +1,19 @@
+//! # Session 2 Test Suite: Sandboxing, Capabilities, and Controlled Effects
+//!
+//! Verifies the security and execution invariants established in Session 2:
+//! - Path traversal attacks (`../../etc/passwd`) are blocked before touching disk.
+//! - Capability-based authorization strictly enforces the Principle of Least Privilege.
+//! - Input arguments are structurally validated against tool schemas.
+//! - Arbitrary shell command injections in subprocess execution are rejected.
+//! - Tool outputs are bounded by byte and line quotas to protect prompt context.
+
 use mini_harness::computer::{Computer, LocalComputer};
 use mini_harness::tools::{Capability, ToolError, ToolRegistry};
 use std::collections::HashSet;
 use tempfile::tempdir;
 
+/// Verifies that directory traversal attacks attempting to access files outside the workspace root
+/// are rejected by `safe_resolve` with a `PathEscape` error.
 #[test]
 fn test_path_traversal_attack_rejected() {
     let dir = tempdir().unwrap();
@@ -26,6 +37,8 @@ fn test_path_traversal_attack_rejected() {
     );
 }
 
+/// Verifies the Principle of Least Privilege: attempting to execute a tool without
+/// the corresponding `Capability` token is rejected with `CapabilityMissing`.
 #[test]
 fn test_missing_capability_rejected() {
     let dir = tempdir().unwrap();
@@ -46,6 +59,8 @@ fn test_missing_capability_rejected() {
     );
 }
 
+/// Verifies that tool argument schemas are strictly enforced prior to execution.
+/// Missing required fields or incorrect types return `InvalidArguments`.
 #[test]
 fn test_malformed_arguments_rejected() {
     let dir = tempdir().unwrap();
@@ -64,6 +79,8 @@ fn test_malformed_arguments_rejected() {
     assert!(matches!(res.unwrap_err(), ToolError::InvalidArguments(_)));
 }
 
+/// Verifies that subprocess arguments cannot inject arbitrary shell commands.
+/// Characters like `;`, `&`, `|` in the test target argument trigger `Disallowed test target`.
 #[test]
 fn test_arbitrary_shell_injection_rejected_in_run_tests() {
     let dir = tempdir().unwrap();
@@ -87,6 +104,8 @@ fn test_arbitrary_shell_injection_rejected_in_run_tests() {
     );
 }
 
+/// Verifies that large tool outputs are bounded according to byte and line limits,
+/// preventing the agent from exhausting its context window with excessive logs.
 #[test]
 fn test_normal_tool_output_is_bounded() {
     let dir = tempdir().unwrap();
@@ -114,6 +133,8 @@ fn test_normal_tool_output_is_bounded() {
     assert!(res.len() <= 100);
 }
 
+/// Verifies that `write_file` creates parent directories automatically, respects
+/// capability authorization, and accurately mutates workspace files.
 #[test]
 fn test_write_file_creates_file_and_enforces_capability() {
     let dir = tempdir().unwrap();

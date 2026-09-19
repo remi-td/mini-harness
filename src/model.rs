@@ -1,13 +1,34 @@
+//! # Model Abstraction, Decision Parsing, and Provider Adapters
+//!
+//! This module implements the boundary between the deterministic harness control loop
+//! and probabilistic language models.
+//!
+//! ### Key Pedagogical Takeaways
+//! 1. **The Model is a Pure Function**: $f(\text{context}) \to \text{Decision}$. The harness passes
+//!    a curated prompt string and receives a structured [`Decision`].
+//! 2. **Deterministic Testing via [`FakeModel`]**: You should never require internet access,
+//!    API keys, or financial expense to run unit tests or evaluate harness control logic.
+//! 3. **Real-World Model Resilience via [`OpenRouterModel`]**: Real foundation models do not always
+//!    emit perfect JSON. They wrap JSON in markdown blocks (` ```json ... ``` `), include
+//!    conversational pleasantries, or vary schemas. Our [`parse_decision`] function normalizes
+//!    these quirks without adding runtime complexity.
+
 use crate::types::Decision;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 
+/// Errors that can occur during model invocation or output interpretation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
+    /// The model emitted text that could not be parsed into a valid [`Decision`].
+    /// In an agentic loop, this is non-fatal: it is fed back to the model as an observation.
     MalformedOutput(String),
+    /// A [`FakeModel`] reached the end of its scripted queue of decisions.
     ExhaustedOutputs,
+    /// An HTTP or network transport failure occurred (e.g. timeout or connection drop).
     Http(String),
+    /// Missing environment variable or misconfigured provider (e.g. absent API key).
     Configuration(String),
 }
 
@@ -24,11 +45,16 @@ impl std::fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {}
 
+/// The core interface implemented by all model providers (fake, mock, or live foundation LLMs).
 pub trait Model {
+    /// Completes a prompt and returns a typed [`Decision`].
     fn complete(&mut self, prompt: &str) -> Result<Decision, ModelError>;
 }
 
-/// Helper to load environment variables from a local `.env` file if not already set.
+/// Lightweight, zero-dependency `.env` file loader.
+///
+/// Avoids dragging in heavy external crates while allowing users to store `OPENROUTER_API_KEY`
+/// and `OPENROUTER_MODEL` in a local `.env` file that is git-ignored.
 pub fn load_env() {
     let path = Path::new(".env");
     if !path.exists() {
@@ -59,15 +85,23 @@ pub fn load_env() {
 
 /// Robust JSON decision parser that strips markdown code fences (```json ... ```),
 /// extracts JSON from conversational filler, and gracefully normalizes model output schemas.
+///
+/// ### Three-Stage Parsing Pipeline
+/// 1. **Direct Deserialization**: If the model output is already clean, valid JSON, parse immediately.
+/// 2. **Outer Fence Stripping**: Uses `rfind("```")` to identify the outermost code fence,
+///    ensuring that code blocks *inside* JSON strings (e.g. ````x = 1````) do not prematurely close parsing.
+/// 3. **Schema Normalization**: If the model emitted a valid JSON object with slightly divergent keys
+///    (such as OpenAI-style `tool_calls` arrays, or omitted `"type": "tool_call"`), normalizes them
+///    into the canonical [`Decision`] enum.
 pub fn parse_decision(raw: &str) -> Result<Decision, ModelError> {
     let trimmed = raw.trim();
 
-    // 1. Direct parse attempt if clean JSON
+    // Stage 1: Direct parse attempt if clean JSON
     if let Ok(d) = serde_json::from_str::<Decision>(trimmed) {
         return Ok(d);
     }
 
-    // 2. Extract from markdown code fences ```json ... ``` or ``` ... ```
+    // Stage 2: Extract from markdown code fences ```json ... ``` or ``` ... ```
     let candidate = if let Some(start_idx) = trimmed.find("```json") {
         let content_after = &trimmed[start_idx + 7..];
         if let Some(end_idx) = content_after.rfind("```") {
@@ -96,7 +130,7 @@ pub fn parse_decision(raw: &str) -> Result<Decision, ModelError> {
         return Ok(d);
     }
 
-    // 3. Fallback: parse as generic JSON Value and normalize common LLM variations
+    // Stage 3: Parse as generic JSON Value and normalize common LLM schema variations
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
         // OpenAI-style tool_calls: [{"function": {"name": "...", "arguments": "{...}"}}]
         if let Some(tool_call) = val.get("tool_calls").and_then(|t| t.as_array()).and_then(|a| a.first()) {
@@ -116,7 +150,7 @@ pub fn parse_decision(raw: &str) -> Result<Decision, ModelError> {
             }
         }
 
-        // Implicit tool_call without "type": "tool_call"
+        // Implicit tool_call omitting "type": "tool_call"
         if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
             if let Some(args) = val.get("arguments") {
                 let call_id = val.get("call_id").and_then(|v| v.as_str()).unwrap_or("c1").to_string();
@@ -141,11 +175,16 @@ pub fn parse_decision(raw: &str) -> Result<Decision, ModelError> {
 }
 
 /// A deterministic model adapter useful for reproducible testing, evaluation, and CI.
+///
+/// Instead of calling a real network endpoint, `FakeModel` pops decisions from a scripted FIFO queue.
+/// This allows you to verify that the harness correctly executes tools, bounds context, and
+/// terminates under budgets without spending money or suffering API latency.
 pub struct FakeModel {
     outputs: VecDeque<Result<String, ModelError>>,
 }
 
 impl FakeModel {
+    /// Creates a fake model from a sequence of typed decisions.
     pub fn from_decisions(decisions: Vec<Decision>) -> Self {
         let outputs = decisions
             .into_iter()
@@ -154,6 +193,7 @@ impl FakeModel {
         Self { outputs }
     }
 
+    /// Creates a fake model from raw output strings (useful for testing syntax error recovery).
     pub fn from_raw_outputs(raw_outputs: Vec<&str>) -> Self {
         let outputs = raw_outputs
             .into_iter()
@@ -174,6 +214,8 @@ impl Model for FakeModel {
 }
 
 /// A live OpenRouter model adapter supporting DeepSeek Flash Latest and other foundation models.
+///
+/// Uses synchronous blocking HTTP (`ureq`) to maintain causal clarity.
 pub struct OpenRouterModel {
     api_key: String,
     model: String,
@@ -181,8 +223,10 @@ pub struct OpenRouterModel {
 }
 
 impl OpenRouterModel {
+    /// The default model configured for mini-harness: DeepSeek Flash Latest.
     pub const DEFAULT_MODEL: &'static str = "~deepseek/deepseek-flash-latest";
 
+    /// Creates an OpenRouter adapter with explicit credentials and model identifier.
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             api_key: api_key.into(),
@@ -191,6 +235,8 @@ impl OpenRouterModel {
         }
     }
 
+    /// Automatically constructs an OpenRouter adapter reading `OPENROUTER_API_KEY` from `.env`
+    /// or the environment, with an optional model override flag.
     pub fn from_env(model_override: Option<String>) -> Result<Self, ModelError> {
         load_env();
 
@@ -208,6 +254,7 @@ impl OpenRouterModel {
         Ok(Self::new(api_key, model))
     }
 
+    /// Returns the currently active model identifier.
     pub fn model_name(&self) -> &str {
         &self.model
     }
@@ -226,6 +273,8 @@ impl Model for OpenRouterModel {
             "temperature": 0.0
         });
 
+        // Use a generous 90-second timeout to accommodate reasoning models
+        // (like DeepSeek Flash) that emit internal reasoning tokens before outputting JSON.
         let agent = ureq::AgentBuilder::new()
             .timeout(std::time::Duration::from_secs(90))
             .build();

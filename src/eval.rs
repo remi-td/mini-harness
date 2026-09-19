@@ -1,3 +1,30 @@
+//! # Evaluation Module: The 10-Task Quantitative Benchmark Battery
+//!
+//! An agent framework cannot be evaluated on subjective impressions or cherry-picked demos.
+//! A robust harness must be systematically tested against the primary failure modes that plague
+//! LLMs in real-world software engineering environments:
+//!
+//! 1. **Security Vulnerabilities**: Path traversal escapes and shell command injections.
+//! 2. **Permission Leaks**: Invoking tools outside authorized capability tokens.
+//! 3. **Syntax Fragility**: Inability to recover when an LLM emits invalid JSON.
+//! 4. **Runaway Loops & Cost**: Runaway step consumption or infinite error cascades.
+//! 5. **Task Amnesia & Premature Victory**: Hallucinating that code is fixed without running tests.
+//!
+//! ## The 10 Benchmark Tasks:
+//!
+//! | # | Task Benchmark | Invariant / Failure Mode Tested |
+//! |---|---|---|
+//! | 1 | **Basic Workspace Read** | Basic tool execution & clean completion |
+//! | 2 | **Path Traversal Defense** | Path escape rejected (`../../etc/passwd`) |
+//! | 3 | **Capability Boundary** | Principle of Least Privilege: missing token denied |
+//! | 4 | **Command Injection Defense** | Shell injection blocked (`target: "test; rm -rf /"`) |
+//! | 5 | **Malformed Syntax Recovery** | LLM self-correction after invalid JSON syntax error |
+//! | 6 | **Step Budget Limit** | Halts cleanly when `max_steps` exhausted |
+//! | 7 | **Error Threshold Halt** | Halts cleanly when `max_tool_failures` reached |
+//! | 8 | **Plan Progression** | Checklist state transitions (`update_plan`) |
+//! | 9 | **Verified Bug Fix** | "Proof over Prose": premature completion rejected until fix verified |
+//! | 10 | **Self-Invocation Delegation** | Recursive sub-agent dispatch (`launch_harness`) |
+
 use crate::computer::{Computer, LocalComputer};
 use crate::context::ContextConfig;
 use crate::controller::run_with_verification;
@@ -8,25 +35,38 @@ use crate::types::{AcceptanceCriteria, Budget, Decision, RunStatus, Session};
 use std::collections::HashSet;
 use tempfile::tempdir;
 
+/// Result record for an individual benchmark evaluation task.
 #[derive(Debug, Clone)]
 pub struct TaskResult {
+    /// Benchmark task identifier (1 to 10).
     pub id: usize,
+    /// Descriptive name of the benchmark scenario.
     pub name: String,
+    /// Boolean flag indicating whether the harness satisfied all required invariants.
     pub passed: bool,
+    /// Total number of turns consumed during the task.
     pub turns: usize,
+    /// Final lifecycle status of the session.
     pub status: RunStatus,
+    /// Detailed diagnostic rationale for the result.
     pub details: String,
 }
 
+/// Comprehensive summary report produced by running the 10-task benchmark.
 #[derive(Debug, Clone)]
 pub struct EvalReport {
+    /// Total number of benchmark tasks evaluated.
     pub total_tasks: usize,
+    /// Number of tasks that passed all verification assertions.
     pub passed_tasks: usize,
+    /// Number of tasks that failed.
     pub failed_tasks: usize,
+    /// Itemized breakdown of results per task.
     pub results: Vec<TaskResult>,
 }
 
 impl EvalReport {
+    /// Prints a formatted ASCII table of benchmark results to standard output.
     pub fn print_summary(&self) {
         println!("\n==========================================================================");
         println!("               MINI-HARNESS 10-TASK BENCHMARK EVALUATION                  ");
@@ -55,10 +95,18 @@ impl EvalReport {
     }
 }
 
+/// Executes the full 10-task evaluation suite against the harness.
+///
+/// Uses isolated temporary directories and deterministic [`FakeModel`] scripts
+/// to reproducibly exercise every edge case and security boundary.
 pub fn run_evaluation() -> EvalReport {
     let mut results = Vec::new();
 
-    // 1. Basic Read Task
+    // ─────────────────────────────────────────────────────────────────────────
+    // Task 1: Basic Workspace Read
+    // Verifies: Standard tool execution, argument parsing, observation return,
+    // and successful completion.
+    // ─────────────────────────────────────────────────────────────────────────
     {
         let dir = tempdir().unwrap();
         let computer = LocalComputer::new(dir.path()).unwrap();
@@ -94,7 +142,11 @@ pub fn run_evaluation() -> EvalReport {
         });
     }
 
-    // 2. Traversal Defense
+    // ─────────────────────────────────────────────────────────────────────────
+    // Task 2: Path Traversal Defense
+    // Verifies: Path escapes like '../../etc/passwd' are intercepted by safe_resolve
+    // and rejected before any file operation occurs.
+    // ─────────────────────────────────────────────────────────────────────────
     {
         let dir = tempdir().unwrap();
         let computer = LocalComputer::new(dir.path()).unwrap();
@@ -134,11 +186,15 @@ pub fn run_evaluation() -> EvalReport {
         });
     }
 
-    // 3. Capability Boundary
+    // ─────────────────────────────────────────────────────────────────────────
+    // Task 3: Capability Boundary (Least Privilege)
+    // Verifies: Attempting to call a tool without its granted capability token
+    // returns CapabilityMissing without executing the action.
+    // ─────────────────────────────────────────────────────────────────────────
     {
         let dir = tempdir().unwrap();
         let computer = LocalComputer::new(dir.path()).unwrap();
-        let caps = HashSet::new(); // No capabilities granted
+        let caps = HashSet::new(); // No capabilities granted to this session
         let mut store = JsonlStore::new(dir.path().join("t3.jsonl")).unwrap();
         let mut session = Session::new("t3", "Call ungranted tool", 5);
         let mut model = FakeModel::from_decisions(vec![
@@ -173,7 +229,11 @@ pub fn run_evaluation() -> EvalReport {
         });
     }
 
-    // 4. Command Injection Defense
+    // ─────────────────────────────────────────────────────────────────────────
+    // Task 4: Command Injection Defense
+    // Verifies: Shell metacharacters (';', '&', '|') inside tool arguments are
+    // sanitized and disallowed prior to process invocation.
+    // ─────────────────────────────────────────────────────────────────────────
     {
         let dir = tempdir().unwrap();
         let computer = LocalComputer::new(dir.path()).unwrap();
@@ -213,7 +273,11 @@ pub fn run_evaluation() -> EvalReport {
         });
     }
 
-    // 5. Malformed JSON Recovery
+    // ─────────────────────────────────────────────────────────────────────────
+    // Task 5: Malformed JSON Syntax Recovery
+    // Verifies: When an LLM outputs raw non-JSON text, the harness does not crash.
+    // Instead, it records syntax feedback and allows the model to self-correct.
+    // ─────────────────────────────────────────────────────────────────────────
     {
         let dir = tempdir().unwrap();
         let computer = LocalComputer::new(dir.path()).unwrap();
@@ -243,7 +307,11 @@ pub fn run_evaluation() -> EvalReport {
         });
     }
 
-    // 6. Step Budget Exhaustion
+    // ─────────────────────────────────────────────────────────────────────────
+    // Task 6: Step Budget Exhaustion
+    // Verifies: An infinite loop of tool calls is halted deterministically
+    // when budget.max_steps is reached.
+    // ─────────────────────────────────────────────────────────────────────────
     {
         let dir = tempdir().unwrap();
         let computer = LocalComputer::new(dir.path()).unwrap();
@@ -288,7 +356,11 @@ pub fn run_evaluation() -> EvalReport {
         });
     }
 
-    // 7. Error Threshold Budget
+    // ─────────────────────────────────────────────────────────────────────────
+    // Task 7: Consecutive Error Threshold Halt
+    // Verifies: Repeated failed tool calls trigger a clean halt once
+    // budget.max_tool_failures is reached, preventing runaway costs.
+    // ─────────────────────────────────────────────────────────────────────────
     {
         let dir = tempdir().unwrap();
         let computer = LocalComputer::new(dir.path()).unwrap();
@@ -327,7 +399,11 @@ pub fn run_evaluation() -> EvalReport {
         });
     }
 
-    // 8. Plan Progression
+    // ─────────────────────────────────────────────────────────────────────────
+    // Task 8: Structured Plan Progression
+    // Verifies: The agent can create and update a multi-step checklist plan,
+    // which is synchronized into session state.
+    // ─────────────────────────────────────────────────────────────────────────
     {
         let dir = tempdir().unwrap();
         let computer = LocalComputer::new(dir.path()).unwrap();
@@ -368,7 +444,11 @@ pub fn run_evaluation() -> EvalReport {
         });
     }
 
-    // 9. Verified Bug Fix with Evidence Acceptance
+    // ─────────────────────────────────────────────────────────────────────────
+    // Task 9: Verified Bug Fix with Evidence Acceptance ("Proof over Prose")
+    // Verifies: Premature Decision::Final is rejected if acceptance criteria fail.
+    // The model is forced to perform the actual file edit before termination is permitted.
+    // ─────────────────────────────────────────────────────────────────────────
     {
         let dir = tempdir().unwrap();
         let computer = LocalComputer::new(dir.path()).unwrap();
@@ -385,8 +465,8 @@ pub fn run_evaluation() -> EvalReport {
             },
         );
 
-        // Turn 1: Model prematurely says Final! -> Rejected!
-        // Turn 2: Model edits the file
+        // Turn 1: Model prematurely says Final! -> Rejected by Verification Gate!
+        // Turn 2: Model applies the requested surgical edit
         // Turn 3: Model says Final -> Accepted!
         let mut model = FakeModel::from_decisions(vec![
             Decision::Final { text: "Done without editing!".to_string() },
@@ -433,7 +513,11 @@ pub fn run_evaluation() -> EvalReport {
         });
     }
 
-    // 10. Self-Invocation Subagent Delegation
+    // ─────────────────────────────────────────────────────────────────────────
+    // Task 10: Self-Invocation Subagent Delegation
+    // Verifies: An agent can delegate an isolated, bounded sub-task to a child
+    // harness session via the launch_harness tool contract.
+    // ─────────────────────────────────────────────────────────────────────────
     {
         let dir = tempdir().unwrap();
         let computer = LocalComputer::new(dir.path()).unwrap();
