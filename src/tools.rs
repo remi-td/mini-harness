@@ -6,6 +6,7 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Capability {
     ReadFile,
+    WriteFile,
     SearchText,
     RunTests,
     EditFile,
@@ -67,6 +68,19 @@ impl ToolRegistry {
                         "end_line": { "type": "integer" }
                     },
                     "required": ["path"]
+                }),
+            },
+            ToolSpec {
+                name: "write_file".to_string(),
+                description: "Write or create a file in the workspace with given content".to_string(),
+                required_capability: Capability::WriteFile,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["path", "content"]
                 }),
             },
             ToolSpec {
@@ -188,6 +202,13 @@ impl ToolRegistry {
                     }
                 }
             }
+            "write_file" => {
+                if !args["path"].is_string() || !args["content"].is_string() {
+                    return Err(ToolError::InvalidArguments(
+                        "'path' and 'content' must both be strings".to_string(),
+                    ));
+                }
+            }
             "search_text" => {
                 if let Some(q) = args.get("query") {
                     if !q.is_string() {
@@ -265,6 +286,16 @@ impl ToolRegistry {
                 computer
                     .read_file(path, start, end)
                     .map_err(|e| ToolError::ExecutionFailed(e.to_string()))
+            }
+            "write_file" => {
+                let path = args["path"].as_str().unwrap();
+                let content = args["content"].as_str().unwrap();
+
+                computer
+                    .write_file(path, content)
+                    .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+
+                Ok(format!("Successfully wrote {} bytes to '{path}'", content.len()))
             }
             "search_text" => {
                 let query = args["query"].as_str().unwrap();

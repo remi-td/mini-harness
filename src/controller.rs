@@ -302,15 +302,20 @@ where
         }
 
         println!("  [Turn {}] Requesting model decision...", session.budget.current_step + 1);
+        let model_start = std::time::Instant::now();
         let prompt = build_context(session, registry.specs(), context_cfg);
         let decision_res = model.complete(&prompt);
+        let model_duration = model_start.elapsed();
 
         session.budget.increment_step();
         let step = session.budget.current_step;
 
         match decision_res {
             Ok(ref dec @ Decision::Final { ref text }) => {
-                println!("  [Turn {step}] Model proposed Final answer.");
+                println!(
+                    "  [Turn {step}] Model completed in {:.2}s -> Proposed Final Answer.",
+                    model_duration.as_secs_f64()
+                );
                 // 1. Evidence-based verification check
                 let verification_result = match &session.acceptance_criteria {
                     AcceptanceCriteria::None => Ok(()),
@@ -348,9 +353,13 @@ where
                 match verification_result {
                     Ok(()) => {
                         // Verification passed: accept final answer
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
                         let event = Event {
                             id: session.events.len() as u64 + 1,
-                            timestamp_ms: 0,
+                            timestamp_ms: now_ms,
                             kind: EventKind::ModelDecision,
                             payload: serde_json::to_value(dec).unwrap(),
                         };
@@ -368,10 +377,15 @@ where
                     Err(failure_reason) => {
                         // Verification failed: reject early completion and feed back evidence
                         session.budget.record_failure();
+                        println!("  [Turn {step}] Acceptance check rejected completion: {failure_reason}");
                         let obs = format!("Completion rejected: {failure_reason}. Please resolve this before finishing.");
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
                         let rej_event = Event {
                             id: session.events.len() as u64 + 1,
-                            timestamp_ms: 0,
+                            timestamp_ms: now_ms,
                             kind: EventKind::ToolResult,
                             payload: serde_json::json!({
                                 "call_id": format!("rej-{step}"),
@@ -399,10 +413,17 @@ where
                 ref name,
                 ref arguments,
             }) => {
-                println!("  [Turn {step}] Model requested tool: {name}({arguments})");
+                println!(
+                    "  [Turn {step}] Model completed in {:.2}s -> ToolCall: {name}({arguments})",
+                    model_duration.as_secs_f64()
+                );
+                let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
                 let call_event = Event {
                     id: session.events.len() as u64 + 1,
-                    timestamp_ms: 0,
+                    timestamp_ms: now_ms,
                     kind: EventKind::ModelDecision,
                     payload: serde_json::to_value(dec).unwrap(),
                 };
@@ -413,6 +434,7 @@ where
                 let name = name.clone();
                 let arguments = arguments.clone();
 
+                let tool_start = std::time::Instant::now();
                 let (observation, is_error) = match registry.dispatch_with_plan(
                     &name,
                     &arguments,
@@ -426,15 +448,23 @@ where
                         (format!("Error executing {name}: {err}"), true)
                     }
                 };
+                let tool_duration = tool_start.elapsed();
 
-                println!(
-                    "  [Turn {step}] Observation: {}",
-                    observation.lines().next().unwrap_or("")
-                );
+                let first_line = observation.lines().next().unwrap_or("");
+                let preview = if first_line.len() > 80 {
+                    format!("{}...", &first_line[..80])
+                } else {
+                    first_line.to_string()
+                };
+                println!("  [Turn {step}] Tool '{name}' executed in {:.2?} -> {preview}", tool_duration);
 
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
                 let result_event = Event {
                     id: session.events.len() as u64 + 1,
-                    timestamp_ms: 0,
+                    timestamp_ms: now_ms,
                     kind: EventKind::ToolResult,
                     payload: serde_json::json!({
                         "call_id": &call_id,
@@ -456,11 +486,19 @@ where
                 });
             }
             Err(ModelError::MalformedOutput(raw)) => {
+                println!(
+                    "  [Turn {step}] Model completed in {:.2}s with syntax error",
+                    model_duration.as_secs_f64()
+                );
                 session.budget.record_failure();
                 let err_obs = format!("Syntax error: invalid JSON. Detail: {raw}");
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
                 let err_event = Event {
                     id: session.events.len() as u64 + 1,
-                    timestamp_ms: 0,
+                    timestamp_ms: now_ms,
                     kind: EventKind::ToolResult,
                     payload: serde_json::json!({
                         "call_id": format!("err-{step}"),
@@ -482,6 +520,10 @@ where
                 });
             }
             Err(ModelError::Http(msg)) => {
+                println!(
+                    "  [Turn {step}] Model completed in {:.2}s with HTTP error: {msg}",
+                    model_duration.as_secs_f64()
+                );
                 session.budget.record_failure();
                 let err_obs = format!("Network/API error: {msg}");
                 let err_event = Event {

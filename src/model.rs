@@ -57,22 +57,27 @@ pub fn load_env() {
     }
 }
 
-/// Robust JSON decision parser that strips markdown code fences (```json ... ```)
-/// and leading/trailing conversational filler from real LLMs.
+/// Robust JSON decision parser that strips markdown code fences (```json ... ```),
+/// extracts JSON from conversational filler, and gracefully normalizes model output schemas.
 pub fn parse_decision(raw: &str) -> Result<Decision, ModelError> {
     let trimmed = raw.trim();
 
-    // 1. Check for markdown code fence ```json ... ```
+    // 1. Direct parse attempt if clean JSON
+    if let Ok(d) = serde_json::from_str::<Decision>(trimmed) {
+        return Ok(d);
+    }
+
+    // 2. Extract from markdown code fences ```json ... ``` or ``` ... ```
     let candidate = if let Some(start_idx) = trimmed.find("```json") {
         let content_after = &trimmed[start_idx + 7..];
-        if let Some(end_idx) = content_after.find("```") {
+        if let Some(end_idx) = content_after.rfind("```") {
             content_after[..end_idx].trim()
         } else {
             content_after.trim()
         }
     } else if let Some(start_idx) = trimmed.find("```") {
         let content_after = &trimmed[start_idx + 3..];
-        if let Some(end_idx) = content_after.find("```") {
+        if let Some(end_idx) = content_after.rfind("```") {
             content_after[..end_idx].trim()
         } else {
             content_after.trim()
@@ -86,6 +91,50 @@ pub fn parse_decision(raw: &str) -> Result<Decision, ModelError> {
     } else {
         trimmed
     };
+
+    if let Ok(d) = serde_json::from_str::<Decision>(candidate) {
+        return Ok(d);
+    }
+
+    // 3. Fallback: parse as generic JSON Value and normalize common LLM variations
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
+        // OpenAI-style tool_calls: [{"function": {"name": "...", "arguments": "{...}"}}]
+        if let Some(tool_call) = val.get("tool_calls").and_then(|t| t.as_array()).and_then(|a| a.first()) {
+            let call_id = tool_call.get("id").and_then(|v| v.as_str()).unwrap_or("c1").to_string();
+            let fn_obj = tool_call.get("function").unwrap_or(tool_call);
+            if let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) {
+                let args = match fn_obj.get("arguments") {
+                    Some(serde_json::Value::String(s)) => serde_json::from_str(s).unwrap_or(serde_json::json!({})),
+                    Some(v @ serde_json::Value::Object(_)) => v.clone(),
+                    _ => serde_json::json!({}),
+                };
+                return Ok(Decision::ToolCall {
+                    call_id,
+                    name: name.to_string(),
+                    arguments: args,
+                });
+            }
+        }
+
+        // Implicit tool_call without "type": "tool_call"
+        if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+            if let Some(args) = val.get("arguments") {
+                let call_id = val.get("call_id").and_then(|v| v.as_str()).unwrap_or("c1").to_string();
+                return Ok(Decision::ToolCall {
+                    call_id,
+                    name: name.to_string(),
+                    arguments: args.clone(),
+                });
+            }
+        }
+
+        // Implicit final without "type": "final"
+        if let Some(text) = val.get("text").or_else(|| val.get("content")).and_then(|v| v.as_str()) {
+            return Ok(Decision::Final {
+                text: text.to_string(),
+            });
+        }
+    }
 
     serde_json::from_str::<Decision>(candidate)
         .map_err(|e| ModelError::MalformedOutput(format!("{e} (raw text: {raw})")))

@@ -43,6 +43,7 @@ Instead of asking a human operator to approve every single command (which breaks
 ```rust
 pub enum Capability {
     ReadFile,
+    WriteFile,
     SearchText,
     RunTests,
 }

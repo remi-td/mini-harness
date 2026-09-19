@@ -130,6 +130,7 @@ fn run_demo_1(live: bool, model_override: Option<String>) {
 
     let mut model = get_model(live, model_override, scripted);
 
+    let start = std::time::Instant::now();
     let status = run(&mut session, &mut model, |name, args| {
         println!("  -> [Harness Tool Dispatch] name={name}, args={args}");
         if name == "read_file" {
@@ -138,8 +139,9 @@ fn run_demo_1(live: bool, model_override: Option<String>) {
             Err(format!("Unknown tool: {name}"))
         }
     });
+    let elapsed = start.elapsed();
 
-    println!("\nSession finished with status: {:?}", status);
+    println!("\nSession finished with status: {:?} (took {:.2}s)", status, elapsed.as_secs_f64());
     println!("Total turns: {}", session.turns.len());
     println!("\nTrajectory Trace:");
     for turn in &session.turns {
@@ -190,13 +192,15 @@ fn run_demo_2(live: bool, model_override: Option<String>) {
     ];
 
     let mut model = get_model(live, model_override, scripted);
+    let start = std::time::Instant::now();
     let status = run(&mut session, &mut model, |name, args| {
         registry
             .dispatch(name, args, &granted_caps, &computer)
             .map_err(|e| e.to_string())
     });
+    let elapsed = start.elapsed();
 
-    println!("Session finished with status: {:?}", status);
+    println!("Session finished with status: {:?} (took {:.2}s)", status, elapsed.as_secs_f64());
     for turn in &session.turns {
         match &turn.decision {
             Decision::ToolCall { name, arguments, .. } => {
@@ -236,6 +240,7 @@ fn run_demo_3(live: bool, model_override: Option<String>) {
 
     let mut model = get_model(live, model_override, scripted);
 
+    let start = std::time::Instant::now();
     let status = run_with_store(
         &mut session,
         &mut model,
@@ -244,8 +249,9 @@ fn run_demo_3(live: bool, model_override: Option<String>) {
         &mut store,
         |_name, _args| Ok(".env:1: TOKEN=ABC-123".to_string()),
     );
+    let elapsed = start.elapsed();
 
-    println!("Session status: {:?}", status);
+    println!("Session status: {:?} (took {:.2}s)", status, elapsed.as_secs_f64());
     let events = JsonlStore::read_events(&log_file).unwrap();
     println!("Persisted events count in JSONL: {}", events.len());
 
@@ -267,6 +273,7 @@ fn run_demo_4(live: bool, model_override: Option<String>) {
     let registry = ToolRegistry::new();
     let mut granted_caps = HashSet::new();
     granted_caps.insert(Capability::ReadFile);
+    granted_caps.insert(Capability::WriteFile);
     granted_caps.insert(Capability::EditFile);
     granted_caps.insert(Capability::UpdatePlan);
 
@@ -308,6 +315,7 @@ fn run_demo_4(live: bool, model_override: Option<String>) {
 
     let mut model = get_model(live, model_override, scripted);
 
+    let start = std::time::Instant::now();
     let status = run_with_verification(
         &mut session,
         &mut model,
@@ -317,8 +325,9 @@ fn run_demo_4(live: bool, model_override: Option<String>) {
         &computer,
         &granted_caps,
     );
+    let elapsed = start.elapsed();
 
-    println!("Session status: {:?}", status);
+    println!("Session status: {:?} (took {:.2}s)", status, elapsed.as_secs_f64());
     println!("Turns executed: {}\n", session.turns.len());
 
     println!("Turn Trace:");
@@ -368,6 +377,7 @@ fn run_live_task(
     let registry = ToolRegistry::new();
     let mut granted_caps = HashSet::new();
     granted_caps.insert(Capability::ReadFile);
+    granted_caps.insert(Capability::WriteFile);
     granted_caps.insert(Capability::SearchText);
     granted_caps.insert(Capability::EditFile);
     granted_caps.insert(Capability::UpdatePlan);
@@ -389,6 +399,7 @@ fn run_live_task(
     let mut session = Session::new("live-session", task_prompt, max_steps);
 
     println!("Starting autonomous control loop...\n");
+    let session_start = std::time::Instant::now();
     let status = run_with_verification(
         &mut session,
         &mut model,
@@ -398,11 +409,13 @@ fn run_live_task(
         &computer,
         &granted_caps,
     );
+    let total_elapsed = session_start.elapsed();
 
     println!("\n=======================================================");
     println!("Execution Finished: {:?}", status);
-    println!("Total Turns: {}", session.turns.len());
-    println!("Audit Log  : {:?}", audit_log);
+    println!("Total Turns       : {}", session.turns.len());
+    println!("Total Duration    : {:.2}s", total_elapsed.as_secs_f64());
+    println!("Audit Log         : {:?}", audit_log);
     println!("=======================================================\n");
 
     for turn in &session.turns {
