@@ -29,7 +29,7 @@ use mini_harness::eval::run_evaluation;
 use mini_harness::model::{FakeModel, Model, OpenRouterModel};
 use mini_harness::store::{replay_session, JsonlStore};
 use mini_harness::tools::{Capability, ToolRegistry};
-use mini_harness::types::{AcceptanceCriteria, Decision, Session};
+use mini_harness::types::{AcceptanceCriteria, Decision, Session, Turn};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use tempfile::tempdir;
@@ -135,6 +135,24 @@ fn get_model(live: bool, model_override: Option<String>, default_decisions: Vec<
     }
 }
 
+/// Formats and displays an execution trajectory trace across turns.
+fn print_trajectory(turns: &[Turn]) {
+    for turn in turns {
+        match &turn.decision {
+            Decision::ToolCall { name, arguments, .. } => {
+                println!("  Turn {}: Action -> {name}({arguments})", turn.step);
+                if let Some(obs) = &turn.observation {
+                    let first_line = obs.lines().next().unwrap_or("");
+                    println!("          Obs    -> {first_line}");
+                }
+            }
+            Decision::Final { text } => {
+                println!("  Turn {}: Final  -> {text}", turn.step);
+            }
+        }
+    }
+}
+
 /// Demonstrates Session 1: The Core Loop and Inversion of Control.
 ///
 /// Features:
@@ -171,24 +189,9 @@ fn run_demo_1(live: bool, model_override: Option<String>) {
             Err(format!("Unknown tool: {name}"))
         }
     });
-    let elapsed = start.elapsed();
-
-    println!("\nSession finished with status: {:?} (took {:.2}s)", status, elapsed.as_secs_f64());
-    println!("Total turns: {}", session.turns.len());
-    println!("\nTrajectory Trace:");
-    for turn in &session.turns {
-        match &turn.decision {
-            Decision::ToolCall { name, arguments, .. } => {
-                println!("  Turn {}: Call {name}({arguments})", turn.step);
-                if let Some(obs) = &turn.observation {
-                    println!("          Obs  {obs}");
-                }
-            }
-            Decision::Final { text } => {
-                println!("  Turn {}: Final {text}", turn.step);
-            }
-        }
-    }
+    println!("\nSession finished with status: {:?} (took {:.2}s)", status, start.elapsed().as_secs_f64());
+    println!("Total turns: {}\n\nTrajectory Trace:", session.turns.len());
+    print_trajectory(&session.turns);
     println!("\nSession 1 demo completed successfully!\n");
 }
 
@@ -235,22 +238,8 @@ fn run_demo_2(live: bool, model_override: Option<String>) {
             .dispatch(name, args, &granted_caps, &computer)
             .map_err(|e| e.to_string())
     });
-    let elapsed = start.elapsed();
-
-    println!("Session finished with status: {:?} (took {:.2}s)", status, elapsed.as_secs_f64());
-    for turn in &session.turns {
-        match &turn.decision {
-            Decision::ToolCall { name, arguments, .. } => {
-                println!("  Step {}: Call {name}({arguments})", turn.step);
-                if let Some(obs) = &turn.observation {
-                    println!("          Obs  {obs}");
-                }
-            }
-            Decision::Final { text } => {
-                println!("  Step {}: Final {text}", turn.step);
-            }
-        }
-    }
+    println!("Session finished with status: {:?} (took {:.2}s)", status, start.elapsed().as_secs_f64());
+    print_trajectory(&session.turns);
     println!("\nSession 2 demo completed successfully!\n");
 }
 
@@ -319,11 +308,12 @@ fn run_demo_4(live: bool, model_override: Option<String>) {
     computer.write_file("main.py", "PORT = 3000\n").unwrap();
 
     let registry = ToolRegistry::new();
-    let mut granted_caps = HashSet::new();
-    granted_caps.insert(Capability::ReadFile);
-    granted_caps.insert(Capability::WriteFile);
-    granted_caps.insert(Capability::EditFile);
-    granted_caps.insert(Capability::UpdatePlan);
+    let granted_caps = HashSet::from([
+        Capability::ReadFile,
+        Capability::WriteFile,
+        Capability::EditFile,
+        Capability::UpdatePlan,
+    ]);
 
     let context_cfg = ContextConfig::default();
 
@@ -373,26 +363,10 @@ fn run_demo_4(live: bool, model_override: Option<String>) {
         &computer,
         &granted_caps,
     );
-    let elapsed = start.elapsed();
 
-    println!("Session status: {:?} (took {:.2}s)", status, elapsed.as_secs_f64());
-    println!("Turns executed: {}\n", session.turns.len());
-
-    println!("Turn Trace:");
-    for turn in &session.turns {
-        match &turn.decision {
-            Decision::ToolCall { name, arguments, .. } => {
-                println!("  Turn {}: Action {name}({arguments})", turn.step);
-                if let Some(obs) = &turn.observation {
-                    println!("          Obs    {}", obs.lines().next().unwrap_or(""));
-                }
-            }
-            Decision::Final { text } => {
-                println!("  Turn {}: Final  {text}", turn.step);
-            }
-        }
-    }
-
+    println!("Session status: {:?} (took {:.2}s)", status, start.elapsed().as_secs_f64());
+    println!("Turns executed: {}\n\nTurn Trace:", session.turns.len());
+    print_trajectory(&session.turns);
     println!("\nFinal File Content: {:?}", computer.read_file("main.py", None, None).unwrap());
     println!("\nSession 4 demo completed successfully!\n");
 }
@@ -424,13 +398,14 @@ fn run_live_task(
     let mut store = JsonlStore::new(&audit_log).expect("Failed to create audit store");
 
     let registry = ToolRegistry::new();
-    let mut granted_caps = HashSet::new();
-    granted_caps.insert(Capability::ReadFile);
-    granted_caps.insert(Capability::WriteFile);
-    granted_caps.insert(Capability::SearchText);
-    granted_caps.insert(Capability::EditFile);
-    granted_caps.insert(Capability::UpdatePlan);
-    granted_caps.insert(Capability::RunTests);
+    let granted_caps = HashSet::from([
+        Capability::ReadFile,
+        Capability::WriteFile,
+        Capability::SearchText,
+        Capability::EditFile,
+        Capability::UpdatePlan,
+        Capability::RunTests,
+    ]);
 
     let mut model = match OpenRouterModel::from_env(model_override) {
         Ok(m) => {
@@ -467,18 +442,5 @@ fn run_live_task(
     println!("Audit Log         : {:?}", audit_log);
     println!("=======================================================\n");
 
-    for turn in &session.turns {
-        match &turn.decision {
-            Decision::ToolCall { name, arguments, .. } => {
-                println!("Step {}: Action -> {name}({arguments})", turn.step);
-                if let Some(obs) = &turn.observation {
-                    let first_line = obs.lines().next().unwrap_or("");
-                    println!("        Observation -> {first_line}");
-                }
-            }
-            Decision::Final { text } => {
-                println!("\n>>> Final Answer <<<\n{text}\n");
-            }
-        }
-    }
+    print_trajectory(&session.turns);
 }

@@ -132,112 +132,117 @@ impl ToolRegistry {
     /// - `update_plan`: Multi-step checklist state tracking.
     /// - `launch_harness`: Recursive sub-agent delegation.
     pub fn new() -> Self {
-        let tools = vec![
-            ToolSpec {
-                name: "read_file".to_string(),
-                description: "Read lines from a file in the workspace".to_string(),
-                required_capability: Capability::ReadFile,
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "start_line": { "type": "integer" },
-                        "end_line": { "type": "integer" }
-                    },
-                    "required": ["path"]
-                }),
-            },
-            ToolSpec {
-                name: "write_file".to_string(),
-                description: "Write or create a file in the workspace with given content".to_string(),
-                required_capability: Capability::WriteFile,
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "content": { "type": "string" }
-                    },
-                    "required": ["path", "content"]
-                }),
-            },
-            ToolSpec {
-                name: "search_text".to_string(),
-                description: "Search for string occurrences across files in the workspace".to_string(),
-                required_capability: Capability::SearchText,
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string" },
-                        "path": { "type": "string" }
-                    },
-                    "required": ["query"]
-                }),
-            },
-            ToolSpec {
-                name: "run_tests".to_string(),
-                description: "Run workspace test suite under allowlisted cargo test".to_string(),
-                required_capability: Capability::RunTests,
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "target": { "type": "string" }
-                    }
-                }),
-            },
-            ToolSpec {
-                name: "edit_file".to_string(),
-                description: "Perform safe, bounded search-and-replace in a file in the workspace".to_string(),
-                required_capability: Capability::EditFile,
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "target": { "type": "string" },
-                        "replacement": { "type": "string" }
-                    },
-                    "required": ["path", "target", "replacement"]
-                }),
-            },
-            ToolSpec {
-                name: "update_plan".to_string(),
-                description: "Update the checklist plan for tracking multi-step work progress".to_string(),
-                required_capability: Capability::UpdatePlan,
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "items": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "id": { "type": "string" },
-                                    "title": { "type": "string" },
-                                    "status": { "type": "string" },
-                                    "acceptance": { "type": "string" }
-                                },
-                                "required": ["id", "title", "status"]
-                            }
-                        }
-                    },
-                    "required": ["items"]
-                }),
-            },
-            ToolSpec {
-                name: "launch_harness".to_string(),
-                description: "Self-invocation: delegate a bounded sub-task to a child harness session".to_string(),
-                required_capability: Capability::LaunchHarness,
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "subtask": { "type": "string" },
-                        "max_steps": { "type": "integer" }
-                    },
-                    "required": ["subtask"]
-                }),
-            },
-        ];
+        let spec = |name: &str, desc: &str, cap: Capability, schema: serde_json::Value| ToolSpec {
+            name: name.to_string(),
+            description: desc.to_string(),
+            required_capability: cap,
+            input_schema: schema,
+        };
 
-        Self { tools }
+        Self {
+            tools: vec![
+                spec(
+                    "read_file",
+                    "Read lines from a file in the workspace",
+                    Capability::ReadFile,
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "start_line": { "type": "integer" },
+                            "end_line": { "type": "integer" }
+                        },
+                        "required": ["path"]
+                    }),
+                ),
+                spec(
+                    "write_file",
+                    "Write or create a file in the workspace with given content",
+                    Capability::WriteFile,
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "content": { "type": "string" }
+                        },
+                        "required": ["path", "content"]
+                    }),
+                ),
+                spec(
+                    "search_text",
+                    "Search for string occurrences across files in the workspace",
+                    Capability::SearchText,
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string" },
+                            "path": { "type": "string" }
+                        },
+                        "required": ["query"]
+                    }),
+                ),
+                spec(
+                    "run_tests",
+                    "Run workspace test suite under allowlisted cargo test",
+                    Capability::RunTests,
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": { "target": { "type": "string" } }
+                    }),
+                ),
+                spec(
+                    "edit_file",
+                    "Perform safe, bounded search-and-replace in a file in the workspace",
+                    Capability::EditFile,
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "target": { "type": "string" },
+                            "replacement": { "type": "string" }
+                        },
+                        "required": ["path", "target", "replacement"]
+                    }),
+                ),
+                spec(
+                    "update_plan",
+                    "Update the checklist plan for tracking multi-step work progress",
+                    Capability::UpdatePlan,
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "items": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": "string" },
+                                        "title": { "type": "string" },
+                                        "status": { "type": "string" },
+                                        "acceptance": { "type": "string" }
+                                    },
+                                    "required": ["id", "title", "status"]
+                                }
+                            }
+                        },
+                        "required": ["items"]
+                    }),
+                ),
+                spec(
+                    "launch_harness",
+                    "Self-invocation: delegate a bounded sub-task to a child harness session",
+                    Capability::LaunchHarness,
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "subtask": { "type": "string" },
+                            "max_steps": { "type": "integer" }
+                        },
+                        "required": ["subtask"]
+                    }),
+                ),
+            ],
+        }
     }
 
     /// Access the registered tool specifications.
@@ -261,17 +266,15 @@ impl ToolRegistry {
         spec: &ToolSpec,
         args: &serde_json::Value,
     ) -> Result<(), ToolError> {
-        if !args.is_object() {
-            return Err(ToolError::InvalidArguments(
-                "Arguments must be a JSON object".to_string(),
-            ));
-        }
+        let obj = args.as_object().ok_or_else(|| {
+            ToolError::InvalidArguments("Arguments must be a JSON object".to_string())
+        })?;
 
         // Validate presence of all required fields
         if let Some(req) = spec.input_schema.get("required").and_then(|r| r.as_array()) {
             for field in req {
                 if let Some(field_name) = field.as_str() {
-                    if args.get(field_name).is_none() {
+                    if !obj.contains_key(field_name) {
                         return Err(ToolError::InvalidArguments(format!(
                             "Missing required argument '{field_name}'"
                         )));
@@ -281,34 +284,26 @@ impl ToolRegistry {
         }
 
         // Semantic type validation per tool specification
+        let check_str = |key: &str| -> Result<(), ToolError> {
+            if let Some(v) = obj.get(key) {
+                if !v.is_string() {
+                    return Err(ToolError::InvalidArguments(format!("'{key}' must be a string")));
+                }
+            }
+            Ok(())
+        };
+
         match spec.name.as_str() {
-            "read_file" => {
-                if let Some(p) = args.get("path") {
-                    if !p.is_string() {
-                        return Err(ToolError::InvalidArguments("'path' must be a string".to_string()));
-                    }
-                }
-            }
+            "read_file" => check_str("path")?,
             "write_file" => {
-                if !args["path"].is_string() || !args["content"].is_string() {
-                    return Err(ToolError::InvalidArguments(
-                        "'path' and 'content' must both be strings".to_string(),
-                    ));
-                }
+                check_str("path")?;
+                check_str("content")?;
             }
-            "search_text" => {
-                if let Some(q) = args.get("query") {
-                    if !q.is_string() {
-                        return Err(ToolError::InvalidArguments("'query' must be a string".to_string()));
-                    }
-                }
-            }
+            "search_text" => check_str("query")?,
             "edit_file" => {
-                if !args["path"].is_string() || !args["target"].is_string() || !args["replacement"].is_string() {
-                    return Err(ToolError::InvalidArguments(
-                        "'path', 'target', and 'replacement' must all be strings".to_string(),
-                    ));
-                }
+                check_str("path")?;
+                check_str("target")?;
+                check_str("replacement")?;
             }
             "update_plan" => {
                 if !args["items"].is_array() {
@@ -317,13 +312,7 @@ impl ToolRegistry {
                     ));
                 }
             }
-            "launch_harness" => {
-                if !args["subtask"].is_string() {
-                    return Err(ToolError::InvalidArguments(
-                        "'subtask' must be a string".to_string(),
-                    ));
-                }
-            }
+            "launch_harness" => check_str("subtask")?,
             _ => {}
         }
 
@@ -428,22 +417,26 @@ impl ToolRegistry {
                     .map_err(|e| ToolError::ExecutionFailed(e.to_string()))
             }
             "update_plan" => {
-                let items_array = args["items"].as_array().unwrap();
-                let mut items = Vec::new();
-                for it in items_array {
-                    let id = it.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let title = it.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let status_str = it.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
-                    let status = match status_str {
-                        "running" => ItemStatus::Running,
-                        "verified" => ItemStatus::Verified,
-                        "blocked" => ItemStatus::Blocked,
-                        "failed" => ItemStatus::Failed,
-                        _ => ItemStatus::Pending,
-                    };
-                    let acceptance = it.get("acceptance").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    items.push(PlanItem { id, title, status, acceptance });
-                }
+                let items = args["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|it| {
+                        let status = match it.get("status").and_then(|v| v.as_str()).unwrap_or("pending") {
+                            "running" => ItemStatus::Running,
+                            "verified" => ItemStatus::Verified,
+                            "blocked" => ItemStatus::Blocked,
+                            "failed" => ItemStatus::Failed,
+                            _ => ItemStatus::Pending,
+                        };
+                        PlanItem {
+                            id: it.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            title: it.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            status,
+                            acceptance: it.get("acceptance").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        }
+                    })
+                    .collect();
 
                 let mut current_plan = plan.take().unwrap_or_default();
                 current_plan.update(items);

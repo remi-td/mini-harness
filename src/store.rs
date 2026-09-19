@@ -191,30 +191,17 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                 session.budget.increment_step();
                 let step = session.budget.current_step;
 
-                match decision {
-                    Decision::Final { text } => {
-                        session.turns.push(Turn {
-                            step,
-                            decision: Decision::Final { text },
-                            observation: None,
-                        });
-                        session.status = RunStatus::Completed;
-                    }
-                    Decision::ToolCall {
-                        call_id,
-                        name,
-                        arguments,
-                    } => {
-                        current_turn = Some(Turn {
-                            step,
-                            decision: Decision::ToolCall {
-                                call_id,
-                                name,
-                                arguments,
-                            },
-                            observation: None,
-                        });
-                    }
+                let is_final = matches!(decision, Decision::Final { .. });
+                let turn = Turn {
+                    step,
+                    decision,
+                    observation: None,
+                };
+                if is_final {
+                    session.turns.push(turn);
+                    session.status = RunStatus::Completed;
+                } else {
+                    current_turn = Some(turn);
                 }
             }
             EventKind::ToolResult => {
