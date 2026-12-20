@@ -158,7 +158,7 @@ This gives operators real-time feedback at every step, and records millisecond t
 
 ## Exploring by Git Branches
 
-The original educational checkpoints are preserved as Git branches. The redesign checkpoints are cumulative commits on the feature branch.
+The original educational checkpoints are preserved as Git branches. The redesign runs through cumulative commits on the feature branch; the four commands exercise its teaching checkpoints.
 
 ```bash
 # Inspect only Session 1 (The Loop)
@@ -220,15 +220,16 @@ cargo run --locked -- demo 4
 cargo run --locked -- eval
 ```
 
-The reconciliation fixture illustrates two ordinary Cargo packages. A scripted controller writes source, the controller tests the candidate against independently specified examples, then atomically advances a bare Git repository. The development computer directory is removed, and a fresh session rebuilds the pinned revision and checks a held-out result. Use a new directory to retain the source and journals beyond the demo:
+The reconciliation fixture illustrates two ordinary Cargo packages. A delegated child writes the arithmetic library and the parent integrates the verified artifact. The scripted development session writes the rest of the source and the controller tests the candidate against independently specified examples, then atomically advances a bare Git repository. The development computer directory is removed, and a fresh session rebuilds the pinned revision and checks a held-out result. Use a new directory to retain the source and journals beyond the demo:
 
 ```bash
 cargo run --locked -- limbs --durable /tmp/mini-harness-study
 revision=$(git --git-dir=/tmp/mini-harness-study/limbs rev-parse HEAD)
 cargo run --locked -- invoke /tmp/mini-harness-study/limbs "$revision" 30,10
+cargo run --locked -- reuse /tmp/mini-harness-study/limbs "$revision" 30,10 --journal /tmp/reuse-study.jsonl
 ```
 
-The output includes the resolved Cargo dependency graph, lockfile SHA-256, binary SHA-256, revision and result. This local fixture executes pre-scripted trusted Rust source. It recreates the workspace and build directory on the same host. A physical computer replacement and hostile-code isolation require provisioned infrastructure.
+The `reuse` command starts a fresh model session with `morph=false` and generated-code permission off. Add `--live` for OpenRouter inference, or separately authorize temporary code with `--scratch-ssh worker.example` on an isolated worker. The retained revision remains pinned. The output includes the resolved Cargo dependency graph, lockfile SHA-256, binary SHA-256, revision and result. This local fixture executes pre-scripted trusted Rust source. It recreates the workspace and build directory on the same host. A physical computer replacement and hostile-code isolation require provisioned infrastructure.
 
 ### SSH execution
 
@@ -236,6 +237,7 @@ Install the same binary on a pre-provisioned worker reachable by SSH. Configure 
 
 ```bash
 cargo run --locked -- run "Inspect the assigned files" --ssh worker.example
+cargo run --locked -- run "Delegate independent file tasks" --delegate
 cargo run --locked -- run "Test the Rust project" --ssh worker.example --run-tests
 cargo run --locked -- run "Run the workspace package" --ssh worker.example --generated-code
 ```

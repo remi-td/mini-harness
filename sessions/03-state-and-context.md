@@ -192,6 +192,6 @@ This validates:
 
 ## Redesign checkpoint
 
-Read [store.rs](../src/store.rs) and [limbs.rs](../src/limbs.rs). A request is charged before inference, effect intents are synced before dispatch, and results include restored budget and plan state. The model can select a bounded set of prior turn numbers through `context`; the journal remains unchanged. A replay with a pending effect or untracked child fails closed.
+Read [store.rs](../src/store.rs) and [limbs.rs](../src/limbs.rs). A request is charged before inference, effect intents are synced before dispatch, and results include restored budget and plan state. The model can select a bounded set of prior turn numbers through `context`, with the latest observation retained; the journal remains unchanged. A replay with a pending effect or untracked child fails closed.
 
 Run `cargo run --locked -- demo 3`, `cargo test --locked --test session3_test`, and `cargo run --locked -- limbs`. In the latter, Git retains two composable Cargo packages. A clean workspace rebuilds the pinned revision with a locked dependency graph and records the binary digest. Explore restoring an old revision and inspecting the resulting journal.
