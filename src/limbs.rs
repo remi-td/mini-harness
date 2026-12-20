@@ -300,7 +300,7 @@ pub fn demo() -> Result<(), String> {
 pub fn demo_at(durable: &Path) -> Result<(), String> {
     use crate::{
         context::ContextConfig,
-        controller::{run_with_store, run_with_verification},
+        controller::{run_with_proof, run_with_verification},
         model::FakeModel,
         store::JsonlStore,
         types::{Decision, RunStatus, Session},
@@ -382,8 +382,8 @@ pub fn demo_at(durable: &Path) -> Result<(), String> {
     session.authority = Some(json!({"limb_policy": policy,"trusted_fixture":true}));
     let mut journal =
         JsonlStore::new(durable.join("development.jsonl")).map_err(|e| e.to_string())?;
-    let mut published = None;
-    let status = run_with_store(
+    let published = std::cell::RefCell::new(None);
+    let status = run_with_proof(
         &mut session,
         &mut model,
         &[],
@@ -400,16 +400,23 @@ pub fn demo_at(durable: &Path) -> Result<(), String> {
             "publish" => {
                 let revision =
                     store.publish(&policy, computer.path(), &[("10,15", "5"), ("10,10", "0")])?;
-                published = Some(revision.clone());
+                *published.borrow_mut() = Some(revision.clone());
                 Ok(revision)
             }
             _ => Err("unknown action".into()),
+        },
+        |_| {
+            if published.borrow().is_some() {
+                Ok(())
+            } else {
+                Err("No verified candidate published".into())
+            }
         },
     );
     if status != RunStatus::Completed {
         return Err("development failed".into());
     }
-    let revision = published.ok_or("no verified publication")?;
+    let revision = published.into_inner().ok_or("no verified publication")?;
     drop(computer);
     let replacement = tempfile::tempdir().map_err(|e| e.to_string())?;
     let root = replacement.path().join("package");
@@ -443,39 +450,49 @@ pub fn demo_at(durable: &Path) -> Result<(), String> {
         Decision::final_answer("Discrepancy -5"),
     ]);
     let mut journal = JsonlStore::new(durable.join("frozen.jsonl")).map_err(|e| e.to_string())?;
-    let mut proof = None;
-    let status = run_with_store(
-        &mut fresh,
-        &mut model,
-        &[],
-        &ContextConfig::default(),
-        &mut journal,
-        |name, args| match name {
-            "write_file" if !frozen.morph => Err("retained source is frozen".into()),
-            "publish" => store.publish(&frozen, &root, &[("10,15", "5")]),
-            "spawn" => {
-                let inherited = frozen.child(
-                    args["morph"].as_bool().unwrap_or(false),
-                    args["generated_code"].as_bool().unwrap_or(false),
-                );
-                if !inherited.morph || !inherited.generated_code {
-                    Err("child authority escalation denied".into())
-                } else {
-                    Err("no child model configured".into())
+    let proof = std::cell::RefCell::new(None::<Value>);
+    let status =
+        run_with_proof(
+            &mut fresh,
+            &mut model,
+            &[],
+            &ContextConfig::default(),
+            &mut journal,
+            |name, args| match name {
+                "write_file" if !frozen.morph => Err("retained source is frozen".into()),
+                "publish" => store.publish(&frozen, &root, &[("10,15", "5")]),
+                "spawn" => {
+                    let inherited = frozen.child(
+                        args["morph"].as_bool().unwrap_or(false),
+                        args["generated_code"].as_bool().unwrap_or(false),
+                    );
+                    if !inherited.morph || !inherited.generated_code {
+                        Err("child authority escalation denied".into())
+                    } else {
+                        Err("no child model configured".into())
+                    }
                 }
-            }
-            "run_generated" if !frozen.generated_code => Err("generated code denied".into()),
-            "run" => {
-                let arguments: Vec<String> =
-                    serde_json::from_value(args["args"].clone()).map_err(|e| e.to_string())?;
-                let evidence = run_package(&root, &frozen.revision, &arguments)?;
-                proof = Some(evidence.clone());
-                Ok(evidence.to_string())
-            }
-            _ => Err("denied".into()),
-        },
-    );
-    let evidence = proof.ok_or("no execution evidence")?;
+                "run_generated" if !frozen.generated_code => Err("generated code denied".into()),
+                "run" => {
+                    let arguments: Vec<String> =
+                        serde_json::from_value(args["args"].clone()).map_err(|e| e.to_string())?;
+                    let evidence = run_package(&root, &frozen.revision, &arguments)?;
+                    *proof.borrow_mut() = Some(evidence.clone());
+                    Ok(evidence.to_string())
+                }
+                _ => Err("denied".into()),
+            },
+            |_| {
+                if proof.borrow().as_ref().is_some_and(|evidence| {
+                    evidence["stdout"].as_str().map(str::trim) == Some("-5")
+                }) {
+                    Ok(())
+                } else {
+                    Err("Held-out discrepancy has not been verified".into())
+                }
+            },
+        );
+    let evidence = proof.into_inner().ok_or("no execution evidence")?;
     if status != RunStatus::Completed
         || evidence["stdout"].as_str().map(str::trim) != Some("-5")
         || store.revision()? != revision
@@ -497,4 +514,89 @@ pub fn invoke(repository: &Path, revision: &str, input: String) -> Result<Value,
     let package = computer.path().join("package");
     store.restore(revision, &package)?;
     run_package(&package, revision, &[input])
+}
+
+/// Verify a fresh frozen model session against independently computed signed cents.
+pub fn reuse<M: crate::model::Model>(
+    repository: &Path,
+    revision: &str,
+    input: &str,
+    model: &mut M,
+    journal_path: &Path,
+) -> Result<Value, String> {
+    use crate::{
+        context::ContextConfig,
+        controller::run_with_proof,
+        store::JsonlStore,
+        tools::{Capability, ToolSpec},
+        types::{RunStatus, Session},
+    };
+    let (a, b) = input
+        .split_once(',')
+        .ok_or("expected expected,actual cents")?;
+    let expected = a.parse::<i64>().map_err(|e| e.to_string())?;
+    let actual = b.parse::<i64>().map_err(|e| e.to_string())?;
+    let discrepancy = actual
+        .checked_sub(expected)
+        .ok_or("discrepancy overflow")?
+        .to_string();
+    let policy = LimbPolicy {
+        revision: revision.into(),
+        morph: false,
+        generated_code: false,
+    };
+    let mut session = Session::new(
+        "reuse",
+        format!("Use the pinned reconcile package to compute the signed discrepancy for {input}."),
+        8,
+    );
+    session.authority = Some(json!({"limb_policy":policy,"trusted_fixture":true}));
+    let tool = ToolSpec {
+        name: "run".into(),
+        description: "Execute the pinned reconciliation package with expected,actual cents.".into(),
+        required_capability: Capability::ReadFile,
+        input_schema: json!({"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}}},"required":["args"]}),
+    };
+    let mut journal = JsonlStore::new(journal_path).map_err(|e| e.to_string())?;
+    let proof = std::cell::RefCell::new(None::<Value>);
+    let status = run_with_proof(
+        &mut session,
+        model,
+        &[tool],
+        &ContextConfig::default(),
+        &mut journal,
+        |name, args| {
+            if name != "run" {
+                return Err("frozen policy denies this action".into());
+            }
+            let arguments: Vec<String> =
+                serde_json::from_value(args["args"].clone()).map_err(|e| e.to_string())?;
+            if arguments.len() != 1 {
+                return Err("expected one argument".into());
+            }
+            let result = invoke(repository, revision, arguments[0].clone())?;
+            *proof.borrow_mut() = Some(result.clone());
+            Ok(result.to_string())
+        },
+        |_| {
+            let proof = proof.borrow();
+            if proof.as_ref().is_some_and(|e| {
+                e["args"] == json!([input])
+                    && e["stdout"].as_str().map(str::trim) == Some(discrepancy.as_str())
+            }) {
+                Ok(())
+            } else {
+                Err(
+                    "The expected input and discrepancy have not been independently verified"
+                        .into(),
+                )
+            }
+        },
+    );
+    if status != RunStatus::Completed {
+        return Err(format!("frozen session {status:?}"));
+    }
+    proof
+        .into_inner()
+        .ok_or("no retained execution evidence".into())
 }

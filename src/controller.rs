@@ -366,11 +366,29 @@ pub fn run_with_store<M, F>(
     tools: &[ToolSpec],
     context_cfg: &ContextConfig,
     store: &mut JsonlStore,
-    mut execute_tool: F,
+    execute_tool: F,
 ) -> RunStatus
 where
     M: Model,
     F: FnMut(&str, &serde_json::Value) -> Result<String, String>,
+{
+    run_with_proof(session,model,tools,context_cfg,store,execute_tool, |_| Ok(()))
+}
+
+/// Run the shared controller with a domain-specific independent verifier.
+pub fn run_with_proof<M, F, V>(
+    session: &mut Session,
+    model: &mut M,
+    tools: &[ToolSpec],
+    context_cfg: &ContextConfig,
+    store: &mut JsonlStore,
+    mut execute_tool: F,
+    verify: V,
+) -> RunStatus
+where
+    M: Model,
+    F: FnMut(&str, &serde_json::Value) -> Result<String, String>,
+    V: FnMut(&str) -> Result<(), String>,
 {
     run_loop(
         session,
@@ -379,7 +397,7 @@ where
         context_cfg,
         Some(store),
         |_, _, name, args| execute_tool(name, args),
-        |_| Ok(()),
+        verify,
         false,
         &std::sync::atomic::AtomicBool::new(false),
         &ModelSlots::default(),

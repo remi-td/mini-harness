@@ -95,6 +95,18 @@ enum Commands {
     Worker,
     /// Rebuild and invoke a trusted pinned reconciliation package.
     Invoke { repository: PathBuf, revision: String, input: String },
+    /// Use a pinned trusted package in a fresh restricted frozen session.
+    Reuse {
+        repository: PathBuf,
+        revision: String,
+        input: String,
+        #[arg(long)]
+        journal: PathBuf,
+        #[arg(long)]
+        live: bool,
+        #[arg(long)]
+        model: Option<String>,
+    },
     /// Retain and rebuild a trusted reconciliation package.
     Limbs {
         /// New directory for retained source and journals.
@@ -133,6 +145,14 @@ fn main() {
         Commands::Worker => { if let Err(e) = mini_harness::ssh::worker() { eprintln!("{e}"); std::process::exit(1); } }
         Commands::Invoke { repository, revision, input } => {
             match mini_harness::limbs::invoke(&repository,&revision,input) { Ok(evidence) => println!("{evidence}"), Err(e) => { eprintln!("{e}"); std::process::exit(1); } }
+        }
+        Commands::Reuse { repository, revision, input, journal, live, model } => {
+            let decisions = vec![Decision::tool_call("run","run",serde_json::json!({"args":[input]})),Decision::final_answer("Reconciled")];
+            let mut model = get_model(live,model,decisions);
+            match mini_harness::limbs::reuse(&repository,&revision,&input,&mut model,&journal) {
+                Ok(evidence)=>println!("{evidence}"),
+                Err(error)=>{eprintln!("{error}");std::process::exit(1);}
+            }
         }
         Commands::Eval => {
             println!("Running mini-harness benchmark evaluation...");
