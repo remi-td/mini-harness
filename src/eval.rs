@@ -106,7 +106,7 @@ struct TestEnv {
 impl TestEnv {
     fn new(id: &str, task: &str, steps: usize, caps: &[Capability]) -> Self {
         let dir = tempdir().unwrap();
-        let computer = LocalComputer::new(dir.path()).unwrap();
+        let computer = LocalComputer::new(dir.path().join("workspace")).unwrap();
         let store = JsonlStore::new(dir.path().join(format!("{id}.jsonl"))).unwrap();
         let session = Session::new(id, task, steps);
         let caps = caps.iter().copied().collect();
@@ -307,8 +307,12 @@ pub fn run_evaluation() -> EvalReport {
             Decision::final_answer("Both results joined"),
         ]).with_children(vec![child("alpha"),child("beta")]);
         let status = env.run(&mut model);
+        let evidence = |index: usize| env.session.turns.get(index).and_then(|turn|turn.observation.as_ref()).and_then(|text|serde_json::from_str::<serde_json::Value>(text).ok()).unwrap_or_default();
+        let a = evidence(2);
+        let b = evidence(3);
+        let overlap = a["start_ms"].as_u64().zip(b["start_ms"].as_u64()).zip(a["end_ms"].as_u64().zip(b["end_ms"].as_u64())).is_some_and(|((start_a,start_b),(end_a,end_b))|start_a.max(start_b)<end_a.min(end_b));
         results.push(env.result(10, "Parallel child sessions",
-            status == RunStatus::Completed && env.obs_contains(2, "alpha") && env.obs_contains(3,"beta"),
+            status == RunStatus::Completed && env.obs_contains(2, "alpha") && env.obs_contains(3,"beta") && overlap,
             status, "Two independent verified child artifacts"));
     }
 

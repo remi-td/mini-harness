@@ -363,12 +363,12 @@ pub(crate) fn run_child<M: Model, C: Computer>(
         return session.status;
     }
     session.authority = Some(authority);
-    let mut children = crate::delegation::Children::new(store.path().with_extension("children"), depth);
+    let children = std::cell::RefCell::new(crate::delegation::Children::new(store.path().with_extension("children"), depth));
     run_loop(
         session, model, registry.specs(), context_cfg, Some(store),
         |session, model, name, args| {
             if matches!(name, "spawn" | "launch_harness" | "status" | "join" | "cancel") {
-                children.dispatch(session, model, name, args, granted_caps)
+                children.borrow_mut().dispatch(cancellation, session, model, name, args, granted_caps)
             } else if name == "context" {
                 let steps = args["steps"].as_array().ok_or("steps must be an array")?;
                 if steps.len() > context_cfg.max_recent_turns { return Err("context view exceeds limit".into()); }
@@ -379,7 +379,13 @@ pub(crate) fn run_child<M: Model, C: Computer>(
                 registry.dispatch_with_plan(name, args, granted_caps, computer, &mut session.plan).map_err(|e| e.to_string())
             }
         },
-        |_text| criteria.verify(computer),
+        |_text| {
+            if children.borrow().has_pending() { return Err("Join or cancel all children before completing".into()); }
+            if matches!(criteria, crate::types::AcceptanceCriteria::TestsMustPass) && !granted_caps.contains(&Capability::RunTests) {
+                return Err("test verification requires execution authority".into());
+            }
+            criteria.verify(computer)
+        },
         true,
         cancellation,
     )

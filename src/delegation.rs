@@ -20,7 +20,9 @@ impl Children {
         Self { children: HashMap::new(), root, depth }
     }
 
-    pub fn dispatch(&mut self, session: &mut Session, model: &mut impl Model, name: &str, args: &Value, caps: &HashSet<Capability>) -> Result<String, String> {
+    pub fn has_pending(&self) -> bool { self.children.values().any(|child| child.worker.is_some()) }
+
+    pub fn dispatch(&mut self, cancellation: &AtomicBool, session: &mut Session, model: &mut impl Model, name: &str, args: &Value, caps: &HashSet<Capability>) -> Result<String, String> {
         if !caps.contains(&Capability::LaunchHarness) { return Err("delegation denied".into()); }
         if name == "spawn" || name == "launch_harness" {
             if self.depth >= 3 || self.children.len() >= 4 { return Err("child limit reached".into()); }
@@ -42,9 +44,12 @@ impl Children {
             let depth = self.depth + 1;
             let worker = std::thread::spawn(move || {
                 let started = std::time::Instant::now();
+                let start_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
                 let status = run_child(&mut child_session, &mut child_model, &ToolRegistry::new(), &ContextConfig::default(), &mut store, &computer, &child_caps, depth, &token);
                 let artifact = if status == RunStatus::Completed { Some(computer.read_file(&path,None,None).map_err(|e| e.to_string())?) } else { None };
-                Ok(serde_json::json!({"status":status,"artifact":artifact,"steps":child_session.budget.current_step,"elapsed_ms":started.elapsed().as_millis()}))
+                let elapsed_ms = started.elapsed().as_millis();
+                let used = child_session.budget.current_step + steps.saturating_sub(child_session.budget.max_steps);
+                Ok(serde_json::json!({"status":status,"artifact":artifact,"steps":used,"start_ms":start_ms,"end_ms":start_ms+elapsed_ms,"elapsed_ms":elapsed_ms}))
             });
             session.budget.max_steps -= steps;
             self.children.insert(id.clone(),Child { cancel, worker:Some(worker), reserved:steps });
@@ -54,8 +59,15 @@ impl Children {
         let child = self.children.get_mut(id).ok_or("unknown child")?;
         if name == "status" { return Ok(serde_json::json!({"finished":child.worker.as_ref().is_none_or(|w| w.is_finished()),"reserved":child.reserved}).to_string()); }
         if name == "cancel" { child.cancel.store(true,Ordering::Relaxed); }
-        let result = child.worker.take().ok_or("child already joined")?.join().map_err(|_| "child panicked")??;
-        // A reservation is conservatively charged in full, including descendant work.
+        let worker = child.worker.take().ok_or("child already joined")?;
+        while !worker.is_finished() {
+            if cancellation.load(Ordering::Relaxed) { child.cancel.store(true,Ordering::Relaxed); }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let result = worker.join().map_err(|_| "child panicked")??;
+        let used = result["steps"].as_u64().unwrap_or(child.reserved as u64) as usize;
+        session.budget.max_steps += child.reserved.saturating_sub(used);
+        if name == "join" && result["status"] != "Completed" { return Err(result.to_string()); }
         Ok(result.to_string())
     }
 }
