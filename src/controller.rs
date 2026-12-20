@@ -102,6 +102,14 @@ where
     E: FnMut(&mut Session, &mut M, &str, &serde_json::Value) -> Result<String, String>,
     V: FnMut(&str) -> Result<(), String>,
 {
+    // Refuse to append a new trajectory to an unrelated or modified journal.
+    if let Some(ref s) = store {
+        match JsonlStore::read_events(s.path()) {
+            Ok(events) if events.is_empty() && session.events.len() == 1 => {},
+            Ok(events) if events == session.events && session.events.len() > 1 => {},
+            _ => { session.status = RunStatus::Failed; return session.status; }
+        }
+    }
     // Record initial Task declaration event if fresh session
     if session.events.len() == 1 && session.status == RunStatus::Running {
         session.events[0].payload = serde_json::json!({"task":session.task,"id":session.id,"budget":session.budget,"acceptance":session.acceptance_criteria,"plan":session.plan,"authority":session.authority,"context_steps":session.context_steps});
@@ -138,14 +146,15 @@ where
 
         let model_start = std::time::Instant::now();
         let messages = build_messages(session, tools, context_cfg);
-        let decision_res = model.complete_messages(&messages).map(|completion| {
+        session.budget.increment_step();
+        if !record_event(session, &mut store, EventKind::ModelRequest, serde_json::json!({"budget":session.budget})) { return session.status; }
+        let decision_res = model.complete_request(&messages, tools).map(|completion| {
             record_event(session, &mut store, EventKind::Usage, serde_json::to_value(completion.usage).expect("serializable usage"));
             completion.decision
         });
         let model_duration = model_start.elapsed();
 
         if session.status != RunStatus::Running { return session.status; }
-        session.budget.increment_step();
         if cancellation.load(std::sync::atomic::Ordering::Relaxed) {
             session.status = RunStatus::Failed;
             record_event(session, &mut store, EventKind::Status, serde_json::json!({"status":"Failed","reason":"cancelled","budget":session.budget}));
@@ -363,9 +372,10 @@ pub(crate) fn run_child<M: Model, C: Computer>(
         return session.status;
     }
     session.authority = Some(authority);
+    let visible_tools: Vec<_> = registry.specs().iter().filter(|tool| granted_caps.contains(&tool.required_capability) || tool.name == "context").cloned().collect();
     let children = std::cell::RefCell::new(crate::delegation::Children::new(store.path().with_extension("children"), depth));
     run_loop(
-        session, model, registry.specs(), context_cfg, Some(store),
+        session, model, &visible_tools, context_cfg, Some(store),
         |session, model, name, args| {
             if matches!(name, "spawn" | "launch_harness" | "status" | "join" | "cancel") {
                 children.borrow_mut().dispatch(cancellation, session, model, name, args, granted_caps)

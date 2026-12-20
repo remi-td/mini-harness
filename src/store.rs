@@ -39,10 +39,8 @@
 //!
 //! $$\text{Session}_N = \mathrm{fold}(\text{InitialState}, \text{Events}_{1 \dots N})$$
 //!
-//! This guarantees:
-//! 1. **Zero Data Loss**: Every event is fsynced/flushed immediately upon creation.
-//! 2. **Crash Resumption**: Replaying the event log recovers the exact state prior to crash.
-//! 3. **Time Travel Debugging**: Replaying events up to turn $K$ allows inspecting past agent state.
+//! Each recorded event is flushed and synced. Replay reconstructs recorded state,
+//! while a missing result identifies an unresolved effect requiring reconciliation.
 
 use crate::types::{Decision, Event, EventKind, RunStatus, Session, Turn};
 use std::fs::{File, OpenOptions};
@@ -76,7 +74,7 @@ impl std::error::Error for StoreError {}
 ///
 /// Designed for low overhead and crash safety:
 /// - Opens file with `append: true, create: true`.
-/// - Flushes after every write to guarantee on-disk durability.
+/// - Flushes and syncs each append.
 pub struct JsonlStore {
     path: PathBuf,
     writer: File,
@@ -154,8 +152,8 @@ impl JsonlStore {
 ///    - `ToolResult`: Pairs observation with the pending turn and tallies errors.
 ///    - `Status`: Sets final execution state (`Completed`, `Failed`, etc.).
 ///
-/// If an agent crashes midway through execution, replaying the event log recovers
-/// the exact execution state at the moment of the crash.
+/// If an agent crashes midway through execution, replay recovers recorded state and
+/// marks incomplete requests or effects as failed.
 pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
     if events.is_empty() {
         return Err(StoreError::CorruptLog("Event log is empty".to_string()));
@@ -190,6 +188,7 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
     session.turns.clear();
 
     let mut current_turn: Option<Turn> = None;
+    let mut model_pending = false;
 
     for (index, event) in events.iter().enumerate() {
         if event.id != index as u64 + 1 {
@@ -197,6 +196,11 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
         }
         match event.kind {
             EventKind::Task | EventKind::Usage => {}
+            EventKind::ModelRequest => {
+                if model_pending || current_turn.is_some() { return Err(StoreError::CorruptLog("Unresolved earlier request".into())); }
+                session.budget = serde_json::from_value(event.payload["budget"].clone()).map_err(StoreError::Serialization)?;
+                model_pending = true;
+            }
             EventKind::ModelDecision => {
                 if current_turn.is_some() {
                     return Err(StoreError::CorruptLog("Unresolved earlier decision".into()));
@@ -204,7 +208,8 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                 let decision: Decision = serde_json::from_value(event.payload.clone())
                     .map_err(StoreError::Serialization)?;
 
-                session.budget.increment_step();
+                if !model_pending { session.budget.increment_step(); }
+                model_pending = false;
                 let step = session.budget.current_step;
 
                 let is_final = matches!(decision, Decision::Final { .. });
@@ -264,6 +269,7 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                 if let Some(budget) = event.payload.get("budget") {
                     session.budget = serde_json::from_value(budget.clone()).map_err(StoreError::Serialization)?;
                 }
+                model_pending = false;
                 if let Some(status_val) = event.payload.get("status") {
                     if let Ok(status) = serde_json::from_value::<RunStatus>(status_val.clone()) {
                         session.status = status;
@@ -280,6 +286,6 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
     }
 
     // A decision with no recorded result may have changed the environment.
-    if current_turn.is_some() || (modern && session.status == RunStatus::Running && session.turns.iter().any(|t| matches!(&t.decision, Decision::Final{..}) || matches!(&t.decision, Decision::ToolCall{name,..} if name=="spawn" || name=="launch_harness"))) { session.status = RunStatus::Failed; }
+    if model_pending || current_turn.is_some() || (modern && session.status == RunStatus::Running && session.turns.iter().any(|t| matches!(&t.decision, Decision::Final{..}) || matches!(&t.decision, Decision::ToolCall{name,..} if name=="spawn" || name=="launch_harness"))) { session.status = RunStatus::Failed; }
     Ok(session)
 }

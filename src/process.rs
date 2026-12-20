@@ -13,7 +13,9 @@ fn drain(mut pipe: impl Read, limit: usize) -> io::Result<(String, bool)> {
     let mut truncated = false;
     loop {
         let n = pipe.read(&mut buffer)?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         let take = n.min(limit.saturating_sub(kept.len()));
         kept.extend_from_slice(&buffer[..take]);
         truncated |= take < n;
@@ -22,12 +24,31 @@ fn drain(mut pipe: impl Read, limit: usize) -> io::Result<(String, bool)> {
 }
 
 /// Retain bounded output while continuously draining both pipes.
-pub fn execute(command: &mut Command, limit: usize, timeout: Duration, cancel: &AtomicBool) -> io::Result<CommandOutput> {
+pub fn execute(
+    command: &mut Command,
+    limit: usize,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<CommandOutput> {
     execute_with_input(command, limit, timeout, cancel, None)
 }
 
-pub fn execute_with_input(command: &mut Command, limit: usize, timeout: Duration, cancel: &AtomicBool, input: Option<&[u8]>) -> io::Result<CommandOutput> {
-    command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+pub fn execute_with_input(
+    command: &mut Command,
+    limit: usize,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    input: Option<&[u8]>,
+) -> io::Result<CommandOutput> {
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
     let mut child = command.spawn()?;
     let pid = child.id();
     let stdout = child.stdout.take().expect("piped stdout");
@@ -36,7 +57,9 @@ pub fn execute_with_input(command: &mut Command, limit: usize, timeout: Duration
     let stdin = child.stdin.take();
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || {
-            if let (Some(mut pipe), Some(bytes)) = (stdin,input) { let _ = pipe.write_all(bytes); }
+            if let (Some(mut pipe), Some(bytes)) = (stdin, input) {
+                let _ = pipe.write_all(bytes);
+            }
         });
         let out = scope.spawn(|| drain(stdout, limit));
         let err = scope.spawn(|| drain(stderr, limit));
@@ -55,10 +78,18 @@ pub fn execute_with_input(command: &mut Command, limit: usize, timeout: Duration
         // Terminate leftover processes holding the pipe open.
         kill_group(pid);
         let _ = writer.join();
-        let (stdout, a) = out.join().map_err(|_| io::Error::other("stdout reader panicked"))??;
-        let (stderr, b) = err.join().map_err(|_| io::Error::other("stderr reader panicked"))??;
+        let (stdout, a) = out
+            .join()
+            .map_err(|_| io::Error::other("stdout reader panicked"))??;
+        let (stderr, b) = err
+            .join()
+            .map_err(|_| io::Error::other("stderr reader panicked"))??;
         Ok(CommandOutput {
-            exit_code: if interrupted { -1 } else { status.code().unwrap_or(-1) },
+            exit_code: if interrupted {
+                -1
+            } else {
+                status.code().unwrap_or(-1)
+            },
             stdout,
             stderr,
             truncated: a || b,
@@ -67,6 +98,9 @@ pub fn execute_with_input(command: &mut Command, limit: usize, timeout: Duration
 }
 
 fn kill_group(pid: u32) {
-    let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{pid}")])
-        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }

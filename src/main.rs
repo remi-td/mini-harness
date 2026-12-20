@@ -9,7 +9,7 @@
 //! - `mini-harness demo [1|2|3|4]`:
 //!   Runs an interactive walkthrough of the specific session concepts:
 //!   - **Session 1**: The Core Loop (Sense ──> Think ──> Act), Inversion of Control, and Stopping Rules.
-//!   - **Session 2**: The Action Boundary, `LocalComputer` sandboxing, and `Capability` allowlists.
+//!   - **Session 2**: The Action Boundary, `LocalComputer` workspaceing, and `Capability` allowlists.
 //!   - **Session 3**: State & Context, JSONL append-only persistence, and deterministic replay fold.
 //!   - **Session 4**: Long Work & Proof, structured plan checklists, and evidence-based verification gates.
 //!
@@ -75,6 +75,9 @@ enum Commands {
         /// Allow Cargo tests on the pre-provisioned worker
         #[arg(long, requires = "ssh")]
         run_tests: bool,
+        /// Permit generated Rust package execution on an isolated SSH worker.
+        #[arg(long, requires = "ssh")]
+        generated_code: bool,
         /// Maximum allowed loop turns
         #[arg(long, default_value_t = 8)]
         max_steps: usize,
@@ -119,9 +122,9 @@ fn main() {
             task,
             workspace,
             max_steps,
-            model, ssh, run_tests,
+            model, ssh, run_tests, generated_code,
         } => {
-            run_live_task(&task, workspace, max_steps, model, ssh, run_tests);
+            run_live_task(&task, workspace, max_steps, model, ssh, run_tests, generated_code);
         }
         Commands::Limbs { durable } => { if let Err(e) = match durable { Some(path) => mini_harness::limbs::demo_at(&path), None => mini_harness::limbs::demo() } { eprintln!("{e}"); std::process::exit(1); } }
         Commands::Worker => { if let Err(e) = mini_harness::ssh::worker() { eprintln!("{e}"); std::process::exit(1); } }
@@ -213,7 +216,7 @@ fn run_demo_1(live: bool, model_override: Option<String>) {
 /// Demonstrates Session 2: The Action Boundary & Capability Sandboxing.
 ///
 /// Features:
-/// - `LocalComputer` sandbox isolating filesystem operations.
+/// - `LocalComputer` workspace isolating filesystem operations.
 /// - Principle of Least Privilege: `read_file` is granted; `run_tests` is denied by policy.
 fn run_demo_2(live: bool, model_override: Option<String>) {
     println!("=== Mini-Harness: Session 2 Demo (The Action Boundary) ===");
@@ -251,7 +254,7 @@ fn run_demo_2(live: bool, model_override: Option<String>) {
 ///
 /// Features:
 /// - Durable JSONL logging of all session events.
-/// - Deterministic replay fold (`replay_session`) verifying 100% state reconstruction fidelity.
+/// - Deterministic replay fold (`replay_session`) verifying recorded turn reconstruction.
 fn run_demo_3(live: bool, model_override: Option<String>) {
     println!("=== Mini-Harness: Session 3 Demo (State & Context) ===");
     let temp_dir = tempdir().expect("Failed to create tempdir");
@@ -287,7 +290,7 @@ fn run_demo_3(live: bool, model_override: Option<String>) {
     let replayed = replay_session(&events).unwrap();
     println!("Replayed session task: {}", replayed.task);
     assert_eq!(replayed.turns.len(), session.turns.len());
-    println!("Session 3 demo completed successfully with 100% replay fidelity!\n");
+    println!("Session 3 demo completed successfully with recorded turns restored!\n");
 }
 
 /// Demonstrates Session 4: Long Work, Checklists, and Acceptance Verification.
@@ -365,6 +368,7 @@ fn run_live_task(
     model_override: Option<String>,
     ssh: Option<String>,
     run_tests: bool,
+    generated_code: bool,
 ) {
     println!("=== Mini-Harness: Live Autonomous Execution ===");
     let temp_workspace = tempdir().expect("Failed to create temp workspace");
@@ -397,6 +401,7 @@ fn run_live_task(
         Capability::UpdatePlan,
     ]);
     if run_tests { granted_caps.insert(Capability::RunTests); }
+    if generated_code { granted_caps.insert(Capability::RunGeneratedCode); }
 
     let mut model = match OpenRouterModel::from_env(model_override) {
         Ok(m) => {

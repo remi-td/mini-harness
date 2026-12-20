@@ -65,6 +65,8 @@ pub enum Capability {
     UpdatePlan,
     /// Permission to spawn recursive child sub-agents for isolated subtasks.
     LaunchHarness,
+    Context,
+    RunGeneratedCode,
 }
 
 /// Metadata specification defining a tool's contract and argument schema.
@@ -228,6 +230,10 @@ impl ToolRegistry {
                         "required": ["items"]
                     }),
                 ),
+                spec("file", "List/read/write/edit files; each operation has its own permission", Capability::ReadFile, serde_json::json!({"type":"object","properties":{"op":{"type":"string","enum":["list","read","write","edit"]},"path":{"type":"string"},"content":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["op","path"]})),
+                spec("search", "Search workspace text", Capability::SearchText, serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"}},"required":["query"]})),
+                spec("run", "Run the workspace Cargo package with argument values", Capability::RunGeneratedCode, serde_json::json!({"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}}},"required":["args"]})),
+                spec("context", "Select past observation steps for the next context view", Capability::Context, serde_json::json!({"type":"object","properties":{"steps":{"type":"array","items":{"type":"integer"}}},"required":["steps"]})),
                 spec("spawn", "Start a child session", Capability::LaunchHarness, serde_json::json!({"type":"object","properties":{"subtask":{"type":"string"},"max_steps":{"type":"integer"},"path":{"type":"string"},"expected":{"type":"string"}},"required":["subtask","max_steps","path","expected"]})),
                 spec("status", "Inspect a child", Capability::LaunchHarness, serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
                 spec("join", "Join a child and return verified artifact", Capability::LaunchHarness, serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
@@ -343,6 +349,25 @@ impl ToolRegistry {
         computer: &C,
         plan: &mut Option<Plan>,
     ) -> Result<String, ToolError> {
+        // Compact File and Search operations reuse the established authority checks.
+        if name == "file" {
+            let op = args["op"].as_str().ok_or_else(|| ToolError::InvalidArguments("missing file operation".into()))?;
+            if op == "list" {
+                if !granted_capabilities.contains(&Capability::ReadFile) { return Err(ToolError::CapabilityMissing("file.list".into())); }
+                let path = args["path"].as_str().ok_or_else(|| ToolError::InvalidArguments("missing path".into()))?;
+                return computer.list_files(path).map_err(|e|ToolError::ExecutionFailed(e.to_string()));
+            }
+            let alias = match op {
+                "read" => "read_file",
+                "write" => "write_file",
+                "edit" => "edit_file",
+                _ => return Err(ToolError::InvalidArguments("unknown file operation".into())),
+            };
+            return self.dispatch_with_plan(alias,args,granted_capabilities,computer,plan);
+        }
+        if name == "search" {
+            return self.dispatch_with_plan("search_text",args,granted_capabilities,computer,plan);
+        }
         // Gate 1: Tool must exist
         let spec = match self.lookup(name) {
             Some(s) => s,
@@ -396,6 +421,11 @@ impl ToolRegistry {
                 computer
                     .search_text(query, subpath)
                     .map_err(|e| ToolError::ExecutionFailed(e.to_string()))
+            }
+            "run" => {
+                let args: Vec<String> = serde_json::from_value(args["args"].clone()).map_err(|e|ToolError::InvalidArguments(e.to_string()))?;
+                let output = computer.run_package(&args).map_err(|e|ToolError::ExecutionFailed(e.to_string()))?;
+                serde_json::to_string(&output).map_err(|e|ToolError::ExecutionFailed(e.to_string()))
             }
             "run_tests" => {
                 let target = args.get("target").and_then(|v| v.as_str());

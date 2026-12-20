@@ -1,0 +1,201 @@
+use mini_harness::{
+    context::{build_messages, ContextConfig},
+    controller::run_with_store,
+    limbs::{self, LimbPolicy, LimbStore},
+    model::{parse_decision, FakeModel},
+    process::execute,
+    store::{replay_session, JsonlStore},
+    types::{Decision, Event, EventKind, RunStatus, Session},
+};
+use serde_json::json;
+use std::{process::Command, sync::atomic::AtomicBool, time::Duration};
+
+#[test]
+fn native_message_roles_and_invalid_arguments() {
+    let mut session = Session::new("roles", "Inspect", 4);
+    session.turns.push(mini_harness::types::Turn {
+        step: 1,
+        decision: Decision::tool_call("call", "read_file", json!({"path":"x"})),
+        observation: Some("environment evidence".into()),
+    });
+    let messages = build_messages(&session, &[], &ContextConfig::default());
+    assert_eq!(messages[0].role, "system");
+    assert_eq!(messages[2].role, "assistant");
+    assert_eq!(messages[3].role, "user");
+    assert!(parse_decision(
+        r#"{"tool_calls":[{"id":"a","function":{"name":"read_file","arguments":"{"}}]}"#
+    )
+    .is_err());
+}
+
+#[test]
+fn subprocess_deadline_and_output_bound() {
+    let cancel = AtomicBool::new(false);
+    let output = execute(
+        Command::new("sh").args(["-c", "yes x | head -c 100000"]),
+        100,
+        Duration::from_secs(3),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(output.exit_code, 0);
+    assert_eq!(output.stdout.len(), 100);
+    assert!(output.truncated);
+    let start = std::time::Instant::now();
+    let output = execute(
+        Command::new("sh").args(["-c", "sleep 30 & wait"]),
+        100,
+        Duration::from_millis(100),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(output.exit_code, -1);
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn unresolved_effect_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let mut store = JsonlStore::new(&path).unwrap();
+    let mut session = Session::new("preserved", "Write", 7);
+    let mut model = FakeModel::from_decisions(vec![
+        Decision::tool_call("write", "write_file", json!({})),
+        Decision::final_answer("done"),
+    ]);
+    assert_eq!(
+        run_with_store(
+            &mut session,
+            &mut model,
+            &[],
+            &ContextConfig::default(),
+            &mut store,
+            |_, _| Ok("written".into())
+        ),
+        RunStatus::Completed
+    );
+    let events = JsonlStore::read_events(&path).unwrap();
+    let replayed = replay_session(&events).unwrap();
+    assert_eq!(replayed.id, "preserved");
+    assert_eq!(replayed.budget, session.budget);
+    let pending = events
+        .iter()
+        .position(|e| e.kind == EventKind::ToolCall)
+        .unwrap();
+    assert_eq!(
+        replay_session(&events[..=pending]).unwrap().status,
+        RunStatus::Failed
+    );
+    let mut invalid = events.clone();
+    invalid.push(Event {
+        id: invalid.len() as u64 + 1,
+        timestamp_ms: 0,
+        kind: EventKind::ToolResult,
+        payload: json!({"call_id":"write","observation":"duplicate"}),
+    });
+    assert!(replay_session(&invalid).is_err());
+}
+
+#[test]
+fn retained_package_rebuilds_and_frozen_child_cannot_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    limbs::demo_at(dir.path()).unwrap();
+    let repo = dir.path().join("limbs");
+    let mut store = LimbStore::open(&repo).unwrap();
+    let revision = store.revision().unwrap();
+    let frozen = LimbPolicy {
+        revision: revision.clone(),
+        morph: false,
+        generated_code: false,
+    };
+    let child = frozen.child(true, true);
+    assert!(!child.morph);
+    assert!(!child.generated_code);
+    assert!(store.publish(&child, dir.path(), &[]).is_err());
+    let proof = limbs::invoke(&repo, &revision, "30,10".into()).unwrap();
+    assert_eq!(proof["stdout"], "-20\n");
+    assert_eq!(proof["source_revision"], revision);
+    assert_eq!(store.revision().unwrap(), revision);
+    assert_eq!(proof["binary_sha256"].as_str().unwrap().len(), 64);
+}
+
+#[test]
+fn parent_cancels_child_and_refunds_unused_reservation() {
+    use mini_harness::{
+        computer::LocalComputer,
+        controller::run_with_verification,
+        tools::{Capability, ToolRegistry},
+    };
+    use std::collections::HashSet;
+    let dir = tempfile::tempdir().unwrap();
+    let computer = LocalComputer::new(dir.path().join("workspace")).unwrap();
+    let mut store = JsonlStore::new(dir.path().join("parent.jsonl")).unwrap();
+    let child = FakeModel::from_decisions(vec![
+        Decision::tool_call(
+            "w",
+            "write_file",
+            json!({"path":"result.txt","content":"unexpected"}),
+        ),
+        Decision::final_answer("done"),
+    ])
+    .with_delay(Duration::from_millis(300));
+    let mut model = FakeModel::from_decisions(vec![
+        Decision::tool_call(
+            "s",
+            "spawn",
+            json!({"subtask":"delayed","max_steps":4,"path":"result.txt","expected":"unexpected"}),
+        ),
+        Decision::tool_call("c", "cancel", json!({"id":"child-1"})),
+        Decision::final_answer("cancelled"),
+    ])
+    .with_children(vec![child]);
+    let mut session = Session::new("parent", "Cancel child", 10);
+    let status = run_with_verification(
+        &mut session,
+        &mut model,
+        &ToolRegistry::new(),
+        &ContextConfig::default(),
+        &mut store,
+        &computer,
+        &HashSet::from([Capability::LaunchHarness, Capability::WriteFile]),
+    );
+    assert_eq!(status, RunStatus::Completed);
+    assert!(!dir
+        .path()
+        .join("parent.children/child-1/workspace/result.txt")
+        .exists());
+    assert!(session.budget.max_steps >= 9);
+    assert_eq!(
+        replay_session(&session.events).unwrap().budget,
+        session.budget
+    );
+}
+
+#[test]
+fn remote_worker_protocol_uses_json_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes"), "fixture").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mini-harness"))
+        .arg("worker")
+        .env("MINI_HARNESS_WORKSPACE", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"op":"read","path":"notes"}"#)
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Result<String, String>>(&output.stdout)
+            .unwrap()
+            .unwrap(),
+        "fixture"
+    );
+}

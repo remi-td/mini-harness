@@ -64,6 +64,9 @@ pub struct Completion {
 }
 
 pub trait Model: Send {
+    fn complete_request(&mut self, messages: &[Message], _tools: &[crate::tools::ToolSpec]) -> Result<Completion, ModelError> {
+        self.complete_messages(messages)
+    }
     fn child(&mut self, _task: &str) -> Result<Box<dyn Model>, ModelError> {
         Err(ModelError::Configuration("No child model configured".into()))
     }
@@ -293,12 +296,23 @@ impl Model for OpenRouterModel {
     }
 
     fn complete_messages(&mut self, messages: &[Message]) -> Result<Completion, ModelError> {
-        let payload = serde_json::json!({
+        self.complete_request(messages, &[])
+    }
+
+    fn complete_request(&mut self, messages: &[Message], tools: &[crate::tools::ToolSpec]) -> Result<Completion, ModelError> {
+        let mut payload = serde_json::json!({
             "model": self.model,
             "messages": messages,
             "temperature": 0.0
         });
 
+        if !tools.is_empty() {
+            payload["tools"] = serde_json::json!(tools.iter().map(|tool| serde_json::json!({
+                "type":"function",
+                "function":{"name":tool.name,"description":tool.description,"parameters":tool.input_schema}
+            })).collect::<Vec<_>>());
+            payload["parallel_tool_calls"] = serde_json::json!(false);
+        }
         // Use a generous 90-second timeout to accommodate reasoning models
         // (like DeepSeek Flash) that emit internal reasoning tokens before outputting JSON.
         let agent = ureq::AgentBuilder::new()
@@ -329,7 +343,12 @@ impl Model for OpenRouterModel {
             }
             parse_decision(&message.to_string())?
         } else {
-            parse_decision(message["content"].as_str().ok_or_else(|| ModelError::MalformedOutput("Missing message content".into()))?)?
+            let content = message["content"].as_str().ok_or_else(|| ModelError::MalformedOutput("Missing message content".into()))?;
+            parse_decision(content).or_else(|error| {
+                if !tools.is_empty() && !content.trim_start().starts_with(['{','`']) {
+                    Ok(Decision::final_answer(content))
+                } else { Err(error) }
+            })?
         };
         Ok(Completion {
             decision,
@@ -342,6 +361,9 @@ impl Model for OpenRouterModel {
 }
 
 impl<T: Model + ?Sized> Model for Box<T> {
+    fn complete_request(&mut self, messages: &[Message], tools: &[crate::tools::ToolSpec]) -> Result<Completion, ModelError> {
+        (**self).complete_request(messages,tools)
+    }
     fn child(&mut self, task: &str) -> Result<Box<dyn Model>, ModelError> { (**self).child(task) }
 
     fn complete_messages(&mut self, messages: &[Message]) -> Result<Completion, ModelError> {

@@ -13,7 +13,8 @@
 //! 4. **Destructive File Rewrites**: Rewriting entire source files from scratch frequently drops
 //!    unrelated functions, introduces syntax bugs, or silently deletes critical code.
 //!
-//! The [`Computer`] abstraction solves this by creating a hardened, deterministic capability boundary:
+//! The [`Computer`] abstraction provides a typed action boundary. The local adapter
+//! is intended for trusted fixtures; OS isolation must be supplied independently.
 //!
 //! ```text
 //! ┌─────────────────────────────────────────────────────────────┐
@@ -43,6 +44,17 @@
 //! ```
 
 use std::fs;
+use std::io::Read;
+
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+
+fn read_bounded_file(path: &Path) -> Result<String, ComputerError> {
+    let mut bytes = Vec::new();
+    fs::File::open(path).map_err(|e| ComputerError::Io(e.to_string()))?.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| ComputerError::Io(e.to_string()))?;
+    if bytes.len() > MAX_FILE_BYTES { return Err(ComputerError::Io("file exceeds one MiB fixture limit".into())); }
+    String::from_utf8(bytes).map_err(|e| ComputerError::Io(e.to_string()))
+}
+
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -101,6 +113,10 @@ pub struct CommandOutput {
 /// 2. Implementing remote execution backends (Docker containers, SSH nodes, WebAssembly).
 /// 3. Enforcing security invariants uniformly before touching disk.
 pub trait Computer {
+    /// List immediate entries in an assigned workspace directory.
+    fn list_files(&self, _path: &str) -> Result<String, ComputerError> {
+        Err(ComputerError::CommandDisallowed("list unsupported".into()))
+    }
     /// Read the contents of a file within the workspace, optionally bounded by line ranges.
     fn read_file(
         &self,
@@ -123,14 +139,18 @@ pub trait Computer {
     /// Fails if `target` is not found, or appears more than once (ambiguous edit).
     fn edit_file(&self, path: &str, target: &str, replacement: &str) -> Result<String, ComputerError>;
 
-    /// Return the canonical root directory of the sandbox.
+    /// Run a generated Cargo package, when the backend explicitly supports it.
+    fn run_package(&self, _args: &[String]) -> Result<CommandOutput, ComputerError> {
+        Err(ComputerError::CommandDisallowed("generated code requires an authorized execution environment".into()))
+    }
+    /// Return the canonical root directory of the workspace.
     fn root(&self) -> &Path;
 }
 
 /// A local filesystem and subprocess implementation of [`Computer`].
 ///
-/// Restricts all operations strictly within a canonical `root` directory,
-/// rejecting any attempts at directory traversal or arbitrary command execution.
+/// Routes file operations through a canonical root. Cargo executes with the
+/// process's OS authority; use this backend for trusted fixtures.
 pub struct LocalComputer {
     root: PathBuf,
     max_output_bytes: usize,
@@ -257,6 +277,13 @@ impl LocalComputer {
 }
 
 impl Computer for LocalComputer {
+    fn list_files(&self, path: &str) -> Result<String, ComputerError> {
+        let directory = self.safe_resolve(path)?;
+        let entries = fs::read_dir(directory).map_err(|e| ComputerError::Io(e.to_string()))?;
+        let names = entries.take(self.max_output_lines.saturating_add(1)).filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        Ok(self.bound_output(&names.join("\n")).0)
+    }
     /// Reads a file within the sandbox, supporting 1-indexed start and end line ranges.
     ///
     /// Line slicing allows the agent to inspect specific functions or diff regions
@@ -272,7 +299,7 @@ impl Computer for LocalComputer {
             return Err(ComputerError::FileNotFound(path.to_string()));
         }
 
-        let content = fs::read_to_string(&resolved).map_err(|e| ComputerError::Io(e.to_string()))?;
+        let content = read_bounded_file(&resolved)?;
 
         // Convert 1-indexed human line numbers to 0-indexed slice bounds without whole-file allocation
         let start = start_line.unwrap_or(1).saturating_sub(1);
@@ -311,7 +338,7 @@ impl Computer for LocalComputer {
                     if path.is_dir() {
                         queue.push(path);
                     } else if path.is_file() {
-                        if let Ok(content) = fs::read_to_string(&path) {
+                        if let Ok(content) = read_bounded_file(&path) {
                             for (line_idx, line) in content.lines().enumerate() {
                                 if line.contains(query) {
                                     let rel = path
@@ -373,6 +400,7 @@ impl Computer for LocalComputer {
 
     /// Writes raw content to a file, creating any required parent directories automatically.
     fn write_file(&self, path: &str, content: &str) -> Result<(), ComputerError> {
+        if content.len() > MAX_FILE_BYTES { return Err(ComputerError::Io("write exceeds one MiB fixture limit".into())); }
         let resolved = self.safe_resolve(path)?;
         if let Some(parent) = resolved.parent() {
             fs::create_dir_all(parent).map_err(|e| ComputerError::Io(e.to_string()))?;
@@ -397,7 +425,7 @@ impl Computer for LocalComputer {
             return Err(ComputerError::FileNotFound(path.to_string()));
         }
 
-        let content = fs::read_to_string(&resolved).map_err(|e| ComputerError::Io(e.to_string()))?;
+        let content = read_bounded_file(&resolved)?;
 
         let mut match_iter = content.match_indices(target);
         if match_iter.next().is_none() {
@@ -413,6 +441,7 @@ impl Computer for LocalComputer {
         }
 
         let new_content = content.replacen(target, replacement, 1);
+        if new_content.len() > MAX_FILE_BYTES { return Err(ComputerError::Io("edit exceeds one MiB fixture limit".into())); }
         fs::write(&resolved, new_content).map_err(|e| ComputerError::Io(e.to_string()))?;
 
         Ok(format!(
@@ -428,7 +457,9 @@ impl Computer for LocalComputer {
 }
 
 impl Computer for Box<dyn Computer> {
+    fn list_files(&self,path:&str) -> Result<String,ComputerError> { (**self).list_files(path) }
     fn root(&self) -> &Path { (**self).root() }
+    fn run_package(&self,args:&[String]) -> Result<CommandOutput,ComputerError> { (**self).run_package(args) }
     fn read_file(&self,p:&str,s:Option<usize>,e:Option<usize>) -> Result<String,ComputerError> { (**self).read_file(p,s,e) }
     fn search_text(&self,q:&str,p:Option<&str>) -> Result<String,ComputerError> { (**self).search_text(q,p) }
     fn run_tests(&self,t:Option<&str>) -> Result<CommandOutput,ComputerError> { (**self).run_tests(t) }

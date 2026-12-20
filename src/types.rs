@@ -157,6 +157,8 @@ pub struct Turn {
 pub enum EventKind {
     /// Provider-reported token counts, nullable when unknown.
     Usage,
+    /// Inference budget was charged before requesting a completion.
+    ModelRequest,
     /// The session was initialized with a task goal.
     Task,
     /// The model completed an inference step and emitted a [`Decision`].
@@ -174,7 +176,7 @@ pub enum EventKind {
 /// An immutable, append-only historical fact recorded in the JSONL audit log.
 ///
 /// The collection of all events forms the complete, causal ground truth of the session.
-/// The `Session` state can be reconstructed with 100% fidelity by replaying these events.
+/// Replay reconstructs the recorded state and identifies unresolved operations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// Monotonically increasing event ID (1, 2, 3...).

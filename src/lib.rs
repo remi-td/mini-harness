@@ -33,7 +33,7 @@
 //! 3. **[Session 3: State and Context](crate::store)** (`sessions/03-state-and-context.md`)
 //!    - *Central Question*: How does an agent work beyond short chat transcripts?
 //!    - *Key Concepts*: Event-sourcing over transcripts, append-only [`JsonlStore`](crate::store::JsonlStore),
-//!      100% replay fidelity via [`replay_session`](crate::store::replay_session), session resumption after crashes,
+//!      recorded-state replay via [`replay_session`](crate::store::replay_session), session resumption after crashes,
 //!      trust-ordered bounded context compaction ([`build_context`](crate::context::build_context)),
 //!      and multi-faceted stopping rules (step limits + error threshold budgets).
 //!
@@ -84,7 +84,7 @@
 //!
 //! 1. [`types`]: The foundational domain vocabulary (`Decision`, `RunStatus`, `Budget`, `Turn`, `Event`).
 //! 2. [`model`]: The model abstraction, parser, fake test harness, and OpenRouter adapter.
-//! 3. [`computer`]: The physical execution sandbox and path traversal defenses.
+//! 3. [`computer`]: The workspace execution and path traversal defenses.
 //! 4. [`tools`]: The capability allowlist and typed tool contract registry.
 //! 5. [`store`]: The append-only event store and deterministic replay engine.
 //! 6. [`context`]: Trust-ordered context construction and sliding-window compaction.
