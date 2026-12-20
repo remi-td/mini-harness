@@ -179,6 +179,11 @@ where
 
         let model_start = std::time::Instant::now();
         let messages = build_messages(session, tools, context_cfg);
+        if messages.iter().map(|message| message.content.len()).sum::<usize>() > 64 * 1024 {
+            session.status = RunStatus::Failed;
+            record_event(session,&mut store,EventKind::Status,serde_json::json!({"status":"Failed","reason":"context exceeds 64 KiB"}));
+            return session.status;
+        }
         let Some(slot) = slots.acquire(cancellation, session.deadline_ms) else {
             session.status = RunStatus::Failed;
             record_event(session,&mut store,EventKind::Status,serde_json::json!({"status":"Failed","reason":"inference slot cancelled or deadline expired"}));
@@ -186,7 +191,8 @@ where
         };
         session.budget.increment_step();
         if !record_event(session, &mut store, EventKind::ModelRequest, serde_json::json!({"budget":session.budget})) { return session.status; }
-        let decision_res = model.complete_request(&messages, tools).map(|completion| {
+        let remaining = std::time::Duration::from_millis(session.deadline_ms.unwrap_or_else(now_ms).saturating_sub(now_ms()));
+        let decision_res = model.complete_bounded(&messages, tools, remaining).map(|completion| {
             record_event(session, &mut store, EventKind::Usage, serde_json::to_value(completion.usage).expect("serializable usage"));
             completion.decision
         });

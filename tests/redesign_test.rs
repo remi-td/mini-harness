@@ -160,10 +160,15 @@ fn parent_cancels_child_and_refunds_unused_reservation() {
         &HashSet::from([Capability::LaunchHarness, Capability::WriteFile]),
     );
     assert_eq!(status, RunStatus::Completed);
-    assert!(!dir
-        .path()
-        .join("parent.children/child-1/workspace/result.txt")
-        .exists());
+    let child_events =
+        JsonlStore::read_events(&dir.path().join("parent.children/child-1/events.jsonl")).unwrap();
+    assert!(!child_events
+        .iter()
+        .any(|event| event.kind == EventKind::ToolCall));
+    assert_eq!(
+        replay_session(&child_events).unwrap().status,
+        RunStatus::Failed
+    );
     assert!(session.budget.max_steps >= 9);
     assert_eq!(
         replay_session(&session.events).unwrap().budget,

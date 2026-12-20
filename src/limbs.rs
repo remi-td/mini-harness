@@ -65,6 +65,22 @@ fn digest(path: &Path) -> Result<String, String> {
         .ok_or("missing hash".into())
 }
 
+const PACKAGE_FILES: [&str; 6] = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "src/main.rs",
+    "README.md",
+    "arithmetic/Cargo.toml",
+    "arithmetic/src/lib.rs",
+];
+
+fn source_digests(root: &Path) -> Result<Vec<String>, String> {
+    PACKAGE_FILES
+        .iter()
+        .map(|file| digest(&root.join(file)))
+        .collect()
+}
+
 /// A controller-owned store. Only the controller may call publication.
 pub struct LimbStore {
     root: PathBuf,
@@ -135,15 +151,7 @@ impl LimbStore {
         }
         let candidate_computer = LocalComputer::new(candidate).map_err(|e| e.to_string())?;
         let staging = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let files = [
-            "Cargo.toml",
-            "Cargo.lock",
-            "src/main.rs",
-            "README.md",
-            "arithmetic/Cargo.toml",
-            "arithmetic/src/lib.rs",
-        ];
-        for file in files {
+        for file in PACKAGE_FILES {
             let from = candidate_computer
                 .safe_resolve(file)
                 .map_err(|e| e.to_string())?;
@@ -157,6 +165,7 @@ impl LimbStore {
                 .map_err(|e| e.to_string())?;
             fs::copy(from, target).map_err(|e| e.to_string())?;
         }
+        let validated_sources = source_digests(staging.path())?;
         cargo(staging.path(), &["test", "--locked", "--offline"])?;
         cargo(&staging.path().join("arithmetic"), &["test", "--offline"])?;
         // The build products and nested lockfile are never retained.
@@ -166,6 +175,9 @@ impl LimbStore {
             if evidence["stdout"].as_str().map(str::trim) != Some(*output) {
                 return Err("independent fixture failed".into());
             }
+        }
+        if validated_sources != source_digests(staging.path())? {
+            return Err("candidate source changed during validation".into());
         }
         git(
             staging.path(),
@@ -210,14 +222,7 @@ impl LimbStore {
             return Err("restore target already exists".into());
         }
         fs::create_dir_all(target).map_err(|e| e.to_string())?;
-        for file in [
-            "Cargo.toml",
-            "Cargo.lock",
-            "src/main.rs",
-            "README.md",
-            "arithmetic/Cargo.toml",
-            "arithmetic/src/lib.rs",
-        ] {
+        for file in PACKAGE_FILES {
             let output = Command::new("git")
                 .current_dir(&self.root)
                 .args(["show", &format!("{revision}:{file}")])
@@ -229,7 +234,12 @@ impl LimbStore {
             let destination = target.join(file);
             fs::create_dir_all(destination.parent().ok_or("missing parent")?)
                 .map_err(|e| e.to_string())?;
-            fs::write(destination, output.stdout).map_err(|e| e.to_string())?;
+            fs::write(&destination, output.stdout).map_err(|e| e.to_string())?;
+            let mut permissions = fs::metadata(&destination)
+                .map_err(|e| e.to_string())?
+                .permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(destination, permissions).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -252,7 +262,8 @@ impl LimbPolicy {
     }
 }
 
-pub fn run_package(root: &Path, revision: &str, args: &[String]) -> Result<Value, String> {
+fn run_package(root: &Path, revision: &str, args: &[String]) -> Result<Value, String> {
+    let original_source = source_digests(root)?;
     let metadata = cargo(
         root,
         &["metadata", "--locked", "--offline", "--format-version", "1"],
@@ -269,8 +280,11 @@ pub fn run_package(root: &Path, revision: &str, args: &[String]) -> Result<Value
         &AtomicBool::new(false),
     )
     .map_err(|e| e.to_string())?;
-    if output.exit_code != 0 {
+    if output.exit_code != 0 || output.truncated {
         return Err(output.stderr);
+    }
+    if original_source != source_digests(root)? {
+        return Err("package source changed during execution".into());
     }
     Ok(
         json!({"source_revision":revision,"lock_sha256":digest(&root.join("Cargo.lock"))?,"binary_sha256":digest(&binary)?,"dependencies":serde_json::from_str::<Value>(&metadata).map_err(|e| e.to_string())?,"args":args,"stdout":output.stdout,"exit_code":output.exit_code}),
@@ -286,7 +300,7 @@ pub fn demo() -> Result<(), String> {
 pub fn demo_at(durable: &Path) -> Result<(), String> {
     use crate::{
         context::ContextConfig,
-        controller::run_with_store,
+        controller::{run_with_store, run_with_verification},
         model::FakeModel,
         store::JsonlStore,
         types::{Decision, RunStatus, Session},
@@ -309,8 +323,49 @@ pub fn demo_at(durable: &Path) -> Result<(), String> {
         ("arithmetic/Cargo.toml","[package]\nname = \"arithmetic\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
         ("arithmetic/src/lib.rs","pub fn difference(expected: i64, actual: i64) -> Option<i64> { actual.checked_sub(expected) }\n#[test] fn signed() { assert_eq!(difference(-10,-15),Some(-5)); }\n"),
     ];
+    // Delegate the arithmetic package to an independent child controller.
+    // The parent receives the exact child artifact and integrates it into
+    // the candidate before the publication session starts.
+    let arithmetic_source = files[5].1;
+    let child = FakeModel::from_decisions(vec![
+        Decision::tool_call(
+            "write",
+            "write_file",
+            json!({"path":"lib.rs","content":arithmetic_source}),
+        ),
+        Decision::final_answer("Arithmetic library written"),
+    ]);
+    let mut parent_model = FakeModel::from_decisions(vec![
+        Decision::tool_call("spawn","spawn",json!({"subtask":"Implement checked signed-cent difference","max_steps":3,"path":"lib.rs","expected":"pub fn difference"})),
+        Decision::tool_call("join","join",json!({"id":"child-1","destination":"arithmetic/src/lib.rs"})),
+        Decision::final_answer("Arithmetic contribution integrated"),
+    ]).with_children(vec![child]);
+    let mut parent = Session::new("delegate", "Develop arithmetic capability", 8).with_acceptance(
+        crate::types::AcceptanceCriteria::FileContains {
+            path: "arithmetic/src/lib.rs".into(),
+            expected: "pub fn difference".into(),
+        },
+    );
+    let mut parent_journal =
+        JsonlStore::new(durable.join("delegation.jsonl")).map_err(|e| e.to_string())?;
+    if run_with_verification(
+        &mut parent,
+        &mut parent_model,
+        &crate::tools::ToolRegistry::new(),
+        &ContextConfig::default(),
+        &mut parent_journal,
+        &local,
+        &std::collections::HashSet::from([
+            crate::tools::Capability::LaunchHarness,
+            crate::tools::Capability::WriteFile,
+        ]),
+    ) != RunStatus::Completed
+    {
+        return Err("child contribution failed verification".into());
+    }
     let mut decisions: Vec<_> = files
         .iter()
+        .take(5)
         .enumerate()
         .map(|(i, (path, content))| {
             Decision::tool_call(

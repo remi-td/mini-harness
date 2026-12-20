@@ -185,7 +185,7 @@ pub fn build_messages(session: &Session, tools: &[ToolSpec], config: &ContextCon
         messages.push(Message { role: "user".into(), content: format!("Current model-proposed plan: {}",plan.render_summary().chars().take(4096).collect::<String>()) });
     }
     let selected: Vec<_> = match &session.context_steps {
-        Some(steps) => session.turns.iter().filter(|turn| steps.contains(&turn.step)).rev().take(config.max_recent_turns).collect(),
+        Some(steps) => session.turns.iter().filter(|turn| steps.contains(&turn.step) || session.turns.last().is_some_and(|latest| latest.step == turn.step)).rev().take(config.max_recent_turns).collect(),
         None => session.turns.iter().rev().take(config.max_recent_turns).collect(),
     };
     for turn in selected.into_iter().rev() {

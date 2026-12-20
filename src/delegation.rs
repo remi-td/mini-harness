@@ -90,7 +90,8 @@ impl Children {
             let id = format!("child-{}", self.children.len() + 1);
             let dir = self.root.join(&id);
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let computer = LocalComputer::new(dir.join("workspace")).map_err(|e| e.to_string())?;
+            let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let computer = LocalComputer::new(workspace.path()).map_err(|e| e.to_string())?;
             let mut store = JsonlStore::new(dir.join("events.jsonl")).map_err(|e| e.to_string())?;
             let mut child_session = Session::new(format!("{}/{}", session.id, id), task, steps)
                 .with_acceptance(AcceptanceCriteria::FileContains {
@@ -108,6 +109,8 @@ impl Children {
             let depth = self.depth + 1;
             let slots = slots.clone();
             let worker = std::thread::spawn(move || {
+                // Keep the disposable workspace alive through execution and verification.
+                let _workspace = workspace;
                 let started = std::time::Instant::now();
                 let start_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

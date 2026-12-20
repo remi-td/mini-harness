@@ -311,10 +311,11 @@ pub fn run_evaluation() -> EvalReport {
         let evidence = |index: usize| env.session.turns.get(index).and_then(|turn|turn.observation.as_ref()).and_then(|text|serde_json::from_str::<serde_json::Value>(text).ok()).unwrap_or_default();
         let a = evidence(2);
         let b = evidence(3);
-        let overlap = a["start_ms"].as_u64().zip(b["start_ms"].as_u64()).zip(a["end_ms"].as_u64().zip(b["end_ms"].as_u64())).is_some_and(|((start_a,start_b),(end_a,end_b))|start_a.max(start_b)<end_a.min(end_b));
+        let overlap_ms = a["start_ms"].as_u64().zip(b["start_ms"].as_u64()).zip(a["end_ms"].as_u64().zip(b["end_ms"].as_u64())).map_or(0, |((start_a,start_b),(end_a,end_b))|end_a.min(end_b).saturating_sub(start_a.max(start_b)));
+        println!("Parallel fixture overlap: {overlap_ms} ms");
         results.push(env.result(10, "Parallel child sessions",
-            status == RunStatus::Completed && env.obs_contains(2, "alpha") && env.obs_contains(3,"beta") && overlap,
-            status, "Two independent verified child artifacts"));
+            status == RunStatus::Completed && env.obs_contains(2, "alpha") && env.obs_contains(3,"beta") && overlap_ms > 0,
+            status, &format!("Two independent verified child artifacts; overlap {overlap_ms} ms")));
     }
 
     let passed_tasks = results.iter().filter(|r| r.passed).count();

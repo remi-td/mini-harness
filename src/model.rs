@@ -64,6 +64,9 @@ pub struct Completion {
 }
 
 pub trait Model: Send {
+    fn complete_bounded(&mut self, messages: &[Message], tools: &[crate::tools::ToolSpec], _timeout: std::time::Duration) -> Result<Completion, ModelError> {
+        self.complete_request(messages, tools)
+    }
     fn complete_request(&mut self, messages: &[Message], _tools: &[crate::tools::ToolSpec]) -> Result<Completion, ModelError> {
         self.complete_messages(messages)
     }
@@ -307,10 +310,14 @@ impl Model for OpenRouterModel {
     }
 
     fn complete_request(&mut self, messages: &[Message], tools: &[crate::tools::ToolSpec]) -> Result<Completion, ModelError> {
+        self.complete_bounded(messages,tools,std::time::Duration::from_secs(90))
+    }
+    fn complete_bounded(&mut self, messages: &[Message], tools: &[crate::tools::ToolSpec], timeout: std::time::Duration) -> Result<Completion, ModelError> {
         let mut payload = serde_json::json!({
             "model": self.model,
             "messages": messages,
-            "temperature": 0.0
+            "temperature": 0.0,
+            "max_tokens": 4096
         });
 
         if !tools.is_empty() {
@@ -323,7 +330,7 @@ impl Model for OpenRouterModel {
         // Use a generous 90-second timeout to accommodate reasoning models
         // (like DeepSeek Flash) that emit internal reasoning tokens before outputting JSON.
         let agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(90))
+            .timeout(timeout.min(std::time::Duration::from_secs(90)).max(std::time::Duration::from_millis(1)))
             .build();
 
         let response = agent
@@ -335,9 +342,11 @@ impl Model for OpenRouterModel {
             .send_json(payload)
             .map_err(|e| ModelError::Http(e.to_string()))?;
 
-        let body: serde_json::Value = response
-            .into_json()
-            .map_err(|e| ModelError::Http(e.to_string()))?;
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        response.into_reader().take(1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e|ModelError::Http(e.to_string()))?;
+        if bytes.len() > 1024 * 1024 { return Err(ModelError::MalformedOutput("Provider response exceeds one MiB".into())); }
+        let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| ModelError::Http(e.to_string()))?;
 
         if let Some(err) = body.get("error") {
             return Err(ModelError::Http(format!("OpenRouter API error: {err}")));
@@ -368,6 +377,9 @@ impl Model for OpenRouterModel {
 }
 
 impl<T: Model + ?Sized> Model for Box<T> {
+    fn complete_bounded(&mut self, messages: &[Message], tools: &[crate::tools::ToolSpec], timeout: std::time::Duration) -> Result<Completion, ModelError> {
+        (**self).complete_bounded(messages,tools,timeout)
+    }
     fn complete_request(&mut self, messages: &[Message], tools: &[crate::tools::ToolSpec]) -> Result<Completion, ModelError> {
         (**self).complete_request(messages,tools)
     }
