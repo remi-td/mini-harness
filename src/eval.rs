@@ -292,17 +292,24 @@ pub fn run_evaluation() -> EvalReport {
             status, "Premature Final rejected; verified fix upon evidence check"));
     }
 
-    // 10. Self-Invocation Subagent Delegation
+    // 10. Independent child controllers produce actual verified files.
     {
-        let mut env = TestEnv::new("t10", "Delegate analysis to sub-agent", 5, &[Capability::LaunchHarness]);
+        let mut env = TestEnv::new("t10", "Delegate two independent tasks", 12, &[Capability::LaunchHarness, Capability::WriteFile]);
+        let child = |value: &str| FakeModel::from_decisions(vec![
+            Decision::tool_call("write", "write_file", serde_json::json!({"path":"result.txt","content":value})),
+            Decision::final_answer("Done"),
+        ]).with_delay(std::time::Duration::from_millis(100));
+        let spawn = |id: &str, value: &str| Decision::tool_call(id, "spawn", serde_json::json!({"subtask":value,"max_steps":3,"path":"result.txt","expected":value}));
         let mut model = FakeModel::from_decisions(vec![
-            Decision::tool_call("sub-1", "launch_harness", serde_json::json!({ "subtask": "Analyze security logs", "max_steps": 3 })),
-            Decision::final_answer("Subagent completed audit"),
-        ]);
+            spawn("s1","alpha"), spawn("s2","beta"),
+            Decision::tool_call("j1","join",serde_json::json!({"id":"child-1"})),
+            Decision::tool_call("j2","join",serde_json::json!({"id":"child-2"})),
+            Decision::final_answer("Both results joined"),
+        ]).with_children(vec![child("alpha"),child("beta")]);
         let status = env.run(&mut model);
-        results.push(env.result(10, "Self-Invocation Delegation",
-            status == RunStatus::Completed && env.obs_contains(0, "Sub-agent execution"),
-            status, "Delegated sub-task via launch_harness tool contract"));
+        results.push(env.result(10, "Parallel child sessions",
+            status == RunStatus::Completed && env.obs_contains(2, "alpha") && env.obs_contains(3,"beta"),
+            status, "Two independent verified child artifacts"));
     }
 
     let passed_tasks = results.iter().filter(|r| r.passed).count();

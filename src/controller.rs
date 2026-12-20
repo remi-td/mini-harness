@@ -95,10 +95,11 @@ fn run_loop<M, E, V>(
     mut execute_tool: E,
     mut verify_final: V,
     verbose: bool,
+    cancellation: &std::sync::atomic::AtomicBool,
 ) -> RunStatus
 where
     M: Model,
-    E: FnMut(&str, &serde_json::Value) -> Result<String, String>,
+    E: FnMut(&mut Session, &mut M, &str, &serde_json::Value) -> Result<String, String>,
     V: FnMut(&str) -> Result<(), String>,
 {
     // Record initial Task declaration event if fresh session
@@ -114,6 +115,11 @@ where
     }
 
     while session.status == RunStatus::Running {
+        if cancellation.load(std::sync::atomic::Ordering::Relaxed) {
+            session.status = RunStatus::Failed;
+            record_event(session, &mut store, EventKind::Status, serde_json::json!({"status":"Failed","reason":"cancelled"}));
+            return session.status;
+        }
         // Gate 1: Stopping rules (step count & failure thresholds)
         if session.budget.is_exhausted() {
             session.status = RunStatus::BudgetExhausted;
@@ -205,7 +211,7 @@ where
                     serde_json::json!({"call_id":call_id})) { return session.status; }
 
                 let tool_start = std::time::Instant::now();
-                let (observation, is_error) = match execute_tool(name, arguments) {
+                let (observation, is_error) = match execute_tool(session, model, name, arguments) {
                     Ok(obs) => (obs, false),
                     Err(err) => {
                         session.budget.record_failure();
@@ -272,7 +278,7 @@ where
 }
 
 /// Minimal Inversion of Control execution loop (Session 1).
-pub fn run<M, F>(session: &mut Session, model: &mut M, execute_tool: F) -> RunStatus
+pub fn run<M, F>(session: &mut Session, model: &mut M, mut execute_tool: F) -> RunStatus
 where
     M: Model,
     F: FnMut(&str, &serde_json::Value) -> Result<String, String>,
@@ -283,9 +289,10 @@ where
         &[],
         &ContextConfig::default(),
         None,
-        execute_tool,
+        |_, _, name, args| execute_tool(name, args),
         |_| Ok(()),
         false,
+        &std::sync::atomic::AtomicBool::new(false),
     )
 }
 
@@ -296,7 +303,7 @@ pub fn run_with_store<M, F>(
     tools: &[ToolSpec],
     context_cfg: &ContextConfig,
     store: &mut JsonlStore,
-    execute_tool: F,
+    mut execute_tool: F,
 ) -> RunStatus
 where
     M: Model,
@@ -308,9 +315,10 @@ where
         tools,
         context_cfg,
         Some(store),
-        execute_tool,
+        |_, _, name, args| execute_tool(name, args),
         |_| Ok(()),
         false,
+        &std::sync::atomic::AtomicBool::new(false),
     )
 }
 
@@ -328,23 +336,29 @@ where
     M: Model,
     C: Computer,
 {
-    let mut plan = session.plan.take();
+
+    run_child(session, model, registry, context_cfg, store, computer, granted_caps, 0, &std::sync::atomic::AtomicBool::new(false))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_child<M: Model, C: Computer>(
+    session: &mut Session, model: &mut M, registry: &ToolRegistry, context_cfg: &ContextConfig,
+    store: &mut JsonlStore, computer: &C, granted_caps: &HashSet<Capability>,
+    depth: usize, cancellation: &std::sync::atomic::AtomicBool,
+) -> RunStatus {
     let criteria = session.acceptance_criteria.clone();
-    let status = run_loop(
-        session,
-        model,
-        registry.specs(),
-        context_cfg,
-        Some(store),
-        |name, args| {
-            registry
-                .dispatch_with_plan(name, args, granted_caps, computer, &mut plan)
-                .map_err(|e| e.to_string())
+    let mut children = crate::delegation::Children::new(store.path().with_extension("children"), depth);
+    run_loop(
+        session, model, registry.specs(), context_cfg, Some(store),
+        |session, model, name, args| {
+            if matches!(name, "spawn" | "launch_harness" | "status" | "join" | "cancel") {
+                children.dispatch(session, model, name, args, granted_caps)
+            } else {
+                registry.dispatch_with_plan(name, args, granted_caps, computer, &mut session.plan).map_err(|e| e.to_string())
+            }
         },
         |_text| criteria.verify(computer),
         true,
-    );
-    session.plan = plan;
-    status
+        cancellation,
+    )
 }
-

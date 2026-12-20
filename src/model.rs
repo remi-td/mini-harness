@@ -64,6 +64,10 @@ pub struct Completion {
 }
 
 pub trait Model: Send {
+    fn child(&mut self, _task: &str) -> Result<Box<dyn Model>, ModelError> {
+        Err(ModelError::Configuration("No child model configured".into()))
+    }
+
     fn complete_messages(&mut self, messages: &[Message]) -> Result<Completion, ModelError> {
         let prompt = messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
         Ok(Completion { decision: self.complete(&prompt)?, usage: Usage::default() })
@@ -184,6 +188,8 @@ pub fn parse_decision(raw: &str) -> Result<Decision, ModelError> {
 /// terminates under budgets without spending money or suffering API latency.
 pub struct FakeModel {
     outputs: VecDeque<Result<String, ModelError>>,
+    children: VecDeque<FakeModel>,
+    delay: std::time::Duration,
 }
 
 impl FakeModel {
@@ -193,7 +199,7 @@ impl FakeModel {
             .into_iter()
             .map(|d| serde_json::to_string(&d).map_err(|e| ModelError::MalformedOutput(e.to_string())))
             .collect();
-        Self { outputs }
+        Self { outputs, children: VecDeque::new(), delay: std::time::Duration::ZERO }
     }
 
     /// Creates a fake model from raw output strings (useful for testing syntax error recovery).
@@ -202,12 +208,27 @@ impl FakeModel {
             .into_iter()
             .map(|s| Ok(s.to_string()))
             .collect();
-        Self { outputs }
+        Self { outputs, children: VecDeque::new(), delay: std::time::Duration::ZERO }
+    }
+}
+
+impl FakeModel {
+    pub fn with_children(mut self, children: Vec<FakeModel>) -> Self {
+        self.children = children.into();
+        self
+    }
+    pub fn with_delay(mut self, delay: std::time::Duration) -> Self {
+        self.delay = delay;
+        self
     }
 }
 
 impl Model for FakeModel {
+    fn child(&mut self, _task: &str) -> Result<Box<dyn Model>, ModelError> {
+        self.children.pop_front().map(|m| Box::new(m) as Box<dyn Model>).ok_or(ModelError::ExhaustedOutputs)
+    }
     fn complete(&mut self, _prompt: &str) -> Result<Decision, ModelError> {
+        std::thread::sleep(self.delay);
         match self.outputs.pop_front() {
             Some(Ok(raw)) => parse_decision(&raw),
             Some(Err(e)) => Err(e),
@@ -264,6 +285,9 @@ impl OpenRouterModel {
 }
 
 impl Model for OpenRouterModel {
+    fn child(&mut self, _task: &str) -> Result<Box<dyn Model>, ModelError> {
+        Ok(Box::new(Self::new(self.api_key.clone(), self.model.clone())))
+    }
     fn complete(&mut self, prompt: &str) -> Result<Decision, ModelError> {
         Ok(self.complete_messages(&[Message { role: "user".into(), content: prompt.into() }])?.decision)
     }
@@ -318,6 +342,8 @@ impl Model for OpenRouterModel {
 }
 
 impl<T: Model + ?Sized> Model for Box<T> {
+    fn child(&mut self, task: &str) -> Result<Box<dyn Model>, ModelError> { (**self).child(task) }
+
     fn complete_messages(&mut self, messages: &[Message]) -> Result<Completion, ModelError> {
         (**self).complete_messages(messages)
     }

@@ -228,6 +228,10 @@ impl ToolRegistry {
                         "required": ["items"]
                     }),
                 ),
+                spec("spawn", "Start a child session", Capability::LaunchHarness, serde_json::json!({"type":"object","properties":{"subtask":{"type":"string"},"max_steps":{"type":"integer"},"path":{"type":"string"},"expected":{"type":"string"}},"required":["subtask","max_steps","path","expected"]})),
+                spec("status", "Inspect a child", Capability::LaunchHarness, serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
+                spec("join", "Join a child and return verified artifact", Capability::LaunchHarness, serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
+                spec("cancel", "Cancel a child", Capability::LaunchHarness, serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
                 spec(
                     "launch_harness",
                     "Self-invocation: delegate a bounded sub-task to a child harness session",
@@ -424,14 +428,7 @@ impl ToolRegistry {
 
                 Ok(format!("Plan updated:\n{summary}"))
             }
-            "launch_harness" => {
-                let subtask = str_arg("subtask")?;
-                let max_steps = args.get("max_steps").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
-
-                Ok(format!(
-                    "[Sub-agent execution] Child harness executed subtask '{subtask}' with budget {max_steps} steps. Verified result: artifacts generated cleanly."
-                ))
-            }
+            "launch_harness" => Err(ToolError::ExecutionFailed("Delegation requires the controller".into())),
             _ => Err(ToolError::CapabilityMissing(name.to_string())),
         }
     }
