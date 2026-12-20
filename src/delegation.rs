@@ -86,12 +86,38 @@ impl Children {
                 .as_str()
                 .ok_or("missing expected artifact content")?
                 .to_owned();
+            let requested_caps: Option<HashSet<Capability>> = args
+                .get("capabilities")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            if requested_caps
+                .as_ref()
+                .is_some_and(|requested| !requested.is_subset(caps))
+            {
+                return Err("child capability escalation denied".into());
+            }
             let mut child_model = model.child(&task).map_err(|e| e.to_string())?;
             let id = format!("child-{}", self.children.len() + 1);
             let dir = self.root.join(&id);
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
             let computer = LocalComputer::new(workspace.path()).map_err(|e| e.to_string())?;
+            if let Some(inputs) = args.get("inputs") {
+                if !caps.contains(&Capability::WriteFile) {
+                    return Err("child input creation denied".into());
+                }
+                let inputs: HashMap<String, String> =
+                    serde_json::from_value(inputs.clone()).map_err(|e| e.to_string())?;
+                if inputs.len() > 16 {
+                    return Err("too many child input files".into());
+                }
+                for (path, content) in inputs {
+                    computer
+                        .write_file(&path, &content)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             let mut store = JsonlStore::new(dir.join("events.jsonl")).map_err(|e| e.to_string())?;
             let mut child_session = Session::new(format!("{}/{}", session.id, id), task, steps)
                 .with_acceptance(AcceptanceCriteria::FileContains {
@@ -99,7 +125,11 @@ impl Children {
                     expected,
                 });
             child_session.deadline_ms = session.deadline_ms;
-            let mut child_caps = caps.clone();
+            child_session.budget.max_tool_failures = session
+                .budget
+                .max_tool_failures
+                .saturating_sub(session.budget.failure_count);
+            let mut child_caps = requested_caps.unwrap_or_else(|| caps.clone());
             // The child workspace uses the trusted-local backend. Do not move
             // executable authority from a remote isolated worker into the host.
             child_caps.remove(&Capability::RunGeneratedCode);

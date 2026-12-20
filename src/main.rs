@@ -78,6 +78,9 @@ enum Commands {
         /// Permit generated Rust package execution on an isolated SSH worker.
         #[arg(long, requires = "ssh")]
         generated_code: bool,
+        /// Permit recursive child sessions with scoped file workspaces.
+        #[arg(long)]
+        delegate: bool,
         /// Maximum allowed loop turns
         #[arg(long, default_value_t = 8)]
         max_steps: usize,
@@ -122,9 +125,9 @@ fn main() {
             task,
             workspace,
             max_steps,
-            model, ssh, run_tests, generated_code,
+            model, ssh, run_tests, generated_code, delegate,
         } => {
-            run_live_task(&task, workspace, max_steps, model, ssh, run_tests, generated_code);
+            run_live_task(&task, workspace, max_steps, model, ssh, run_tests, generated_code, delegate);
         }
         Commands::Limbs { durable } => { if let Err(e) = match durable { Some(path) => mini_harness::limbs::demo_at(&path), None => mini_harness::limbs::demo() } { eprintln!("{e}"); std::process::exit(1); } }
         Commands::Worker => { if let Err(e) = mini_harness::ssh::worker() { eprintln!("{e}"); std::process::exit(1); } }
@@ -369,6 +372,7 @@ fn run_live_task(
     ssh: Option<String>,
     run_tests: bool,
     generated_code: bool,
+    delegate: bool,
 ) {
     println!("=== Mini-Harness: Live Autonomous Execution ===");
     let temp_workspace = tempdir().expect("Failed to create temp workspace");
@@ -402,6 +406,7 @@ fn run_live_task(
     ]);
     if run_tests { granted_caps.insert(Capability::RunTests); }
     if generated_code { granted_caps.insert(Capability::RunGeneratedCode); }
+    if delegate { granted_caps.insert(Capability::LaunchHarness); }
 
     let mut model = match OpenRouterModel::from_env(model_override) {
         Ok(m) => {
