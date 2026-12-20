@@ -79,6 +79,12 @@ enum Commands {
     },
     /// Run the 10-task benchmark evaluation suite
     Eval,
+    /// Retain and rebuild a trusted reconciliation package.
+    Limbs {
+        /// New directory for retained source and journals.
+        #[arg(long)]
+        durable: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -107,6 +113,7 @@ fn main() {
         } => {
             run_live_task(&task, workspace, max_steps, model);
         }
+        Commands::Limbs { durable } => { if let Err(e) = match durable { Some(path) => mini_harness::limbs::demo_at(&path), None => mini_harness::limbs::demo() } { eprintln!("{e}"); std::process::exit(1); } }
         Commands::Eval => {
             println!("Running mini-harness benchmark evaluation...");
             let report = run_evaluation();
