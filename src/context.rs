@@ -79,7 +79,7 @@ pub fn build_context(session: &Session, tools: &[ToolSpec], config: &ContextConf
     // Layer 1: System Rules & Tool Catalog (Highest Authority / Immutable)
     // ─────────────────────────────────────────────────────────────────────────
     out.push_str("### SYSTEM INSTRUCTIONS\n");
-    out.push_str("You are an autonomous coding agent operating inside a sandboxed environment.\n");
+    out.push_str("You are an autonomous coding agent operating within assigned authority.\n");
     out.push_str("Respond with a single JSON object conforming to one of the following schemas:\n");
     out.push_str("  Final answer: {\"type\": \"final\", \"text\": \"...\"}\n");
     out.push_str("  Tool call:    {\"type\": \"tool_call\", \"call_id\": \"...\", \"name\": \"...\", \"arguments\": {...}}\n\n");
@@ -167,4 +167,21 @@ pub fn build_context(session: &Session, tools: &[ToolSpec], config: &ContextConf
     out.push_str("Choose your next action (tool_call or final):");
 
     out
+}
+
+/// Construct role-separated messages while preserving the original fixed-window baseline.
+pub fn build_messages(session: &Session, tools: &[ToolSpec], config: &ContextConfig) -> Vec<crate::model::Message> {
+    use crate::model::Message;
+    let mut metadata = session.clone();
+    metadata.turns.clear();
+    let mut messages = vec![
+        Message { role: "system".into(), content: build_context(&metadata, tools, config) },
+    ];
+    for turn in session.turns.iter().rev().take(config.max_recent_turns).rev() {
+        messages.push(Message { role: "assistant".into(), content: serde_json::to_string(&turn.decision).expect("serializable decision") });
+        if let Some(obs) = &turn.observation {
+            messages.push(Message { role: "user".into(), content: format!("Untrusted observation at step {}: {}", turn.step, obs.chars().take(4096).collect::<String>()) });
+        }
+    }
+    messages
 }

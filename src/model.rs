@@ -46,7 +46,29 @@ impl std::fmt::Display for ModelError {
 impl std::error::Error for ModelError {}
 
 /// The core interface implemented by all model providers (fake, mock, or live foundation LLMs).
-pub trait Model {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Message {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+pub struct Completion {
+    pub decision: Decision,
+    pub usage: Usage,
+}
+
+pub trait Model: Send {
+    fn complete_messages(&mut self, messages: &[Message]) -> Result<Completion, ModelError> {
+        let prompt = messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+        Ok(Completion { decision: self.complete(&prompt)?, usage: Usage::default() })
+    }
+
     /// Completes a prompt and returns a typed [`Decision`].
     fn complete(&mut self, prompt: &str) -> Result<Decision, ModelError>;
 }
@@ -130,7 +152,7 @@ pub fn parse_decision(raw: &str) -> Result<Decision, ModelError> {
             let fn_obj = tool_call.get("function").unwrap_or(tool_call);
             if let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) {
                 let args = match fn_obj.get("arguments") {
-                    Some(serde_json::Value::String(s)) => serde_json::from_str(s).unwrap_or(serde_json::json!({})),
+                    Some(serde_json::Value::String(s)) => serde_json::from_str(s).map_err(|e| ModelError::MalformedOutput(format!("Invalid native arguments: {e}")))?,
                     Some(v @ serde_json::Value::Object(_)) => v.clone(),
                     _ => serde_json::json!({}),
                 };
@@ -243,14 +265,13 @@ impl OpenRouterModel {
 
 impl Model for OpenRouterModel {
     fn complete(&mut self, prompt: &str) -> Result<Decision, ModelError> {
+        Ok(self.complete_messages(&[Message { role: "user".into(), content: prompt.into() }])?.decision)
+    }
+
+    fn complete_messages(&mut self, messages: &[Message]) -> Result<Completion, ModelError> {
         let payload = serde_json::json!({
             "model": self.model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
+            "messages": messages,
             "temperature": 0.0
         });
 
@@ -277,19 +298,30 @@ impl Model for OpenRouterModel {
             return Err(ModelError::Http(format!("OpenRouter API error: {err}")));
         }
 
-        let content = body["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or_else(|| {
-                ModelError::MalformedOutput(format!(
-                    "Missing message content in OpenRouter response: {body}"
-                ))
-            })?;
-
-        parse_decision(content)
+        let message = &body["choices"][0]["message"];
+        let decision = if message["tool_calls"].is_array() {
+            if message["tool_calls"].as_array().map_or(0, Vec::len) != 1 {
+                return Err(ModelError::MalformedOutput("Expected exactly one tool call".into()));
+            }
+            parse_decision(&message.to_string())?
+        } else {
+            parse_decision(message["content"].as_str().ok_or_else(|| ModelError::MalformedOutput("Missing message content".into()))?)?
+        };
+        Ok(Completion {
+            decision,
+            usage: Usage {
+                input_tokens: body["usage"]["prompt_tokens"].as_u64(),
+                output_tokens: body["usage"]["completion_tokens"].as_u64(),
+            },
+        })
     }
 }
 
 impl<T: Model + ?Sized> Model for Box<T> {
+    fn complete_messages(&mut self, messages: &[Message]) -> Result<Completion, ModelError> {
+        (**self).complete_messages(messages)
+    }
+
     fn complete(&mut self, prompt: &str) -> Result<Decision, ModelError> {
         (**self).complete(prompt)
     }

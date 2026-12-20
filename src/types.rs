@@ -155,6 +155,8 @@ pub struct Turn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
+    /// Provider-reported token counts, nullable when unknown.
+    Usage,
     /// The session was initialized with a task goal.
     Task,
     /// The model completed an inference step and emitted a [`Decision`].

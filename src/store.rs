@@ -183,7 +183,7 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
 
     for event in events {
         match event.kind {
-            EventKind::Task => {}
+            EventKind::Task | EventKind::Usage => {}
             EventKind::ModelDecision => {
                 let decision: Decision = serde_json::from_value(event.payload.clone())
                     .map_err(StoreError::Serialization)?;

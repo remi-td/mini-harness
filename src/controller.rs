@@ -22,7 +22,7 @@
 //!      and physically tests acceptance criteria before permitting termination.
 
 use crate::computer::Computer;
-use crate::context::{build_context, ContextConfig};
+use crate::context::{build_messages, ContextConfig};
 use crate::model::{Model, ModelError};
 use crate::store::JsonlStore;
 use crate::tools::{Capability, ToolRegistry, ToolSpec};
@@ -127,8 +127,11 @@ where
         }
 
         let model_start = std::time::Instant::now();
-        let prompt = build_context(session, tools, context_cfg);
-        let decision_res = model.complete(&prompt);
+        let messages = build_messages(session, tools, context_cfg);
+        let decision_res = model.complete_messages(&messages).map(|completion| {
+            record_event(session, &mut store, EventKind::Usage, serde_json::to_value(completion.usage).expect("serializable usage"));
+            completion.decision
+        });
         let model_duration = model_start.elapsed();
 
         session.budget.increment_step();
