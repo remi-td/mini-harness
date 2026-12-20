@@ -378,7 +378,15 @@ pub(crate) fn run_child<M: Model, C: Computer>(
         session, model, &visible_tools, context_cfg, Some(store),
         |session, model, name, args| {
             if matches!(name, "spawn" | "launch_harness" | "status" | "join" | "cancel") {
-                children.borrow_mut().dispatch(cancellation, session, model, name, args, granted_caps)
+                let result = children.borrow_mut().dispatch(cancellation, session, model, name, args, granted_caps)?;
+                if name == "join" {
+                    if let Some(destination) = args["destination"].as_str() {
+                        let evidence: serde_json::Value = serde_json::from_str(&result).map_err(|e|e.to_string())?;
+                        let artifact = evidence["artifact"].as_str().ok_or("child did not return verified artifact")?;
+                        registry.dispatch("write_file",&serde_json::json!({"path":destination,"content":artifact}),granted_caps,computer).map_err(|e|e.to_string())?;
+                    }
+                }
+                Ok(result)
             } else if name == "context" {
                 let steps = args["steps"].as_array().ok_or("steps must be an array")?;
                 if steps.len() > context_cfg.max_recent_turns { return Err("context view exceeds limit".into()); }

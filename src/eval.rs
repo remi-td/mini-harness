@@ -295,6 +295,7 @@ pub fn run_evaluation() -> EvalReport {
     // 10. Independent child controllers produce actual verified files.
     {
         let mut env = TestEnv::new("t10", "Delegate two independent tasks", 12, &[Capability::LaunchHarness, Capability::WriteFile]);
+        env.session.acceptance_criteria = AcceptanceCriteria::FilesContain {files:vec![("alpha.txt".into(),"alpha".into()),("beta.txt".into(),"beta".into())]};
         let child = |value: &str| FakeModel::from_decisions(vec![
             Decision::tool_call("write", "write_file", serde_json::json!({"path":"result.txt","content":value})),
             Decision::final_answer("Done"),
@@ -302,8 +303,8 @@ pub fn run_evaluation() -> EvalReport {
         let spawn = |id: &str, value: &str| Decision::tool_call(id, "spawn", serde_json::json!({"subtask":value,"max_steps":3,"path":"result.txt","expected":value}));
         let mut model = FakeModel::from_decisions(vec![
             spawn("s1","alpha"), spawn("s2","beta"),
-            Decision::tool_call("j1","join",serde_json::json!({"id":"child-1"})),
-            Decision::tool_call("j2","join",serde_json::json!({"id":"child-2"})),
+            Decision::tool_call("j1","join",serde_json::json!({"id":"child-1","destination":"alpha.txt"})),
+            Decision::tool_call("j2","join",serde_json::json!({"id":"child-2","destination":"beta.txt"})),
             Decision::final_answer("Both results joined"),
         ]).with_children(vec![child("alpha"),child("beta")]);
         let status = env.run(&mut model);

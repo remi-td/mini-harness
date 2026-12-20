@@ -207,6 +207,8 @@ pub enum AcceptanceCriteria {
         /// Expected substring that must be present in the file content.
         expected: String,
     },
+    /// All file checks must pass independently.
+    FilesContain { files: Vec<(String, String)> },
     /// Task is only complete if the workspace test suite passes with exit code 0.
     TestsMustPass,
 }
@@ -223,6 +225,12 @@ impl AcceptanceCriteria {
                 )),
                 Err(e) => Err(format!("Acceptance criteria failed: {e}")),
             },
+            Self::FilesContain { files } => {
+                for (path, expected) in files {
+                    Self::FileContains {path:path.clone(), expected:expected.clone()}.verify(computer)?;
+                }
+                Ok(())
+            }
             Self::TestsMustPass => match computer.run_tests(None) {
                 Ok(out) if out.exit_code == 0 => Ok(()),
                 Ok(out) => Err(format!(

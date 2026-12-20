@@ -236,7 +236,7 @@ impl ToolRegistry {
                 spec("context", "Select past observation steps for the next context view", Capability::Context, serde_json::json!({"type":"object","properties":{"steps":{"type":"array","items":{"type":"integer"}}},"required":["steps"]})),
                 spec("spawn", "Start a child session", Capability::LaunchHarness, serde_json::json!({"type":"object","properties":{"subtask":{"type":"string"},"max_steps":{"type":"integer"},"path":{"type":"string"},"expected":{"type":"string"}},"required":["subtask","max_steps","path","expected"]})),
                 spec("status", "Inspect a child", Capability::LaunchHarness, serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
-                spec("join", "Join a child and return verified artifact", Capability::LaunchHarness, serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
+                spec("join", "Join a child and return verified artifact, optionally integrating into the parent workspace", Capability::LaunchHarness, serde_json::json!({"type":"object","properties":{"id":{"type":"string"},"destination":{"type":"string"}},"required":["id"]})),
                 spec("cancel", "Cancel a child", Capability::LaunchHarness, serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
                 spec(
                     "launch_harness",

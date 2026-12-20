@@ -78,6 +78,8 @@ impl std::error::Error for StoreError {}
 pub struct JsonlStore {
     path: PathBuf,
     writer: File,
+    next_id: u64,
+    failed: bool,
 }
 
 impl JsonlStore {
@@ -96,16 +98,28 @@ impl JsonlStore {
             .open(&path)
             .map_err(StoreError::Io)?;
 
-        Ok(Self { path, writer })
+        writer.try_lock().map_err(|e| StoreError::CorruptLog(format!("Journal already locked or lock failed: {e}")))?;
+        let events = Self::read_events(&path)?;
+        if events.iter().enumerate().any(|(i,event)|event.id != i as u64 + 1) {
+            return Err(StoreError::CorruptLog("Nonsequential event IDs".into()));
+        }
+        let next_id = events.len() as u64 + 1;
+        Ok(Self { path, writer, next_id, failed:false })
     }
 
     /// Serializes an [`Event`] to JSON and appends it as a single line, followed by an immediate flush.
     pub fn append(&mut self, event: &Event) -> Result<(), StoreError> {
-        let line = serde_json::to_string(event).map_err(StoreError::Serialization)?;
-        writeln!(self.writer, "{line}").map_err(StoreError::Io)?;
-        // Immediate flush ensures durability before next external action starts
-        self.writer.flush().map_err(StoreError::Io)?;
-        self.writer.sync_data().map_err(StoreError::Io)?;
+        if self.failed || event.id != self.next_id {
+            return Err(StoreError::CorruptLog("Journal append disabled or unexpected event id".into()));
+        }
+        let mut line = serde_json::to_vec(event).map_err(StoreError::Serialization)?;
+        line.push(b'\n');
+        let result = self.writer.write_all(&line).and_then(|_|self.writer.flush()).and_then(|_|self.writer.sync_data());
+        if let Err(error) = result {
+            self.failed = true;
+            return Err(StoreError::Io(error));
+        }
+        self.next_id += 1;
         Ok(())
     }
 
