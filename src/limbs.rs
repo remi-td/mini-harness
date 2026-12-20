@@ -10,6 +10,12 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+fn configure_author(root: &Path) -> Result<(),String> {
+    git(root,&["config","user.name","Mini-Harness"])?;
+    git(root,&["config","user.email","mini-harness@example.invalid"])?;
+    Ok(())
+}
+
 fn cargo(root: &Path, args: &[&str]) -> Result<String, String> {
     let result = execute(Command::new("cargo").current_dir(root).args(args), 1024 * 1024, Duration::from_secs(60), &AtomicBool::new(false)).map_err(|e| e.to_string())?;
     if result.exit_code != 0 || result.truncated { return Err(result.stderr); }
@@ -27,12 +33,20 @@ pub struct LimbStore { root: PathBuf }
 
 impl LimbStore {
     pub fn init(root: &Path) -> Result<Self, String> {
-        fs::create_dir_all(root).map_err(|e| e.to_string())?;
-        git(root,&["init","--quiet"])?;
-        git(root,&["config","user.name","Mini-Harness"])?;
-        git(root,&["config","user.email","mini-harness@example.invalid"])?;
-        git(root,&["commit","--allow-empty","-m","Initial capability repository"])?;
-        Ok(Self { root: root.to_owned() })
+        fs::create_dir(root).map_err(|e| e.to_string())?;
+        git(root,&["init","--bare","--initial-branch=main","--quiet"])?;
+        let initial = tempfile::tempdir().map_err(|e|e.to_string())?;
+        git(initial.path(),&["init","--initial-branch=main","--quiet"])?;
+        configure_author(initial.path())?;
+        git(initial.path(),&["commit","--allow-empty","-m","Initial capability repository"])?;
+        git(initial.path(),&["push",root.to_str().ok_or("invalid repository path")?,"HEAD:refs/heads/main"])?;
+        Ok(Self { root: root.canonicalize().map_err(|e| e.to_string())? })
+    }
+
+    pub fn open(root: &Path) -> Result<Self,String> {
+        let root = root.canonicalize().map_err(|e|e.to_string())?;
+        if git(&root,&["rev-parse","--is-bare-repository"])? != "true" { return Err("expected bare limb repository".into()); }
+        Ok(Self { root })
     }
 
     pub fn revision(&self) -> Result<String, String> { git(&self.root,&["rev-parse","HEAD"]) }
@@ -42,7 +56,7 @@ impl LimbStore {
         if !policy.morph { return Err("morph is false: publication denied".into()); }
         if self.revision()? != policy.revision { return Err("publication conflict".into()); }
         let staging = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let files = ["Cargo.toml","Cargo.lock","src/main.rs","README.md"];
+        let files = ["Cargo.toml","Cargo.lock","src/main.rs","README.md","arithmetic/Cargo.toml","arithmetic/src/lib.rs"];
         for file in files {
             let from = candidate.join(file);
             if !fs::symlink_metadata(&from).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) { return Err(format!("invalid candidate file {file}")); }
@@ -55,13 +69,15 @@ impl LimbStore {
             let evidence = run_package(staging.path(), &policy.revision, &[input.to_string()])?;
             if evidence["stdout"].as_str().map(str::trim) != Some(*output) { return Err("independent fixture failed".into()); }
         }
-        for file in files {
-            let target = self.root.join(file);
-            fs::create_dir_all(target.parent().ok_or("missing parent")?).map_err(|e| e.to_string())?;
-            fs::copy(staging.path().join(file),target).map_err(|e| e.to_string())?;
-        }
-        git(&self.root,&["add","Cargo.toml","Cargo.lock","src/main.rs","README.md"])?;
-        git(&self.root,&["commit","-m","Verified candidate"])?;
+        git(staging.path(),&["init","--initial-branch=main","--quiet"])?;
+        configure_author(staging.path())?;
+        let remote = self.root.to_str().ok_or("invalid repository path")?;
+        git(staging.path(),&["fetch",remote,&policy.revision])?;
+        git(staging.path(),&["reset","--mixed",&policy.revision])?;
+        git(staging.path(),&["add","Cargo.toml","Cargo.lock","src/main.rs","README.md","arithmetic"])?;
+        git(staging.path(),&["commit","-m","Verified candidate"])?;
+        // Git checks the current remote ref atomically when advancing it.
+        git(staging.path(),&["push",&format!("--force-with-lease=refs/heads/main:{}",policy.revision),remote,"HEAD:refs/heads/main"])?;
         self.revision()
     }
 
@@ -70,7 +86,7 @@ impl LimbStore {
         if revision.len()!=40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("expected full Git revision".into()); }
         if target.exists() { return Err("restore target already exists".into()); }
         fs::create_dir_all(target).map_err(|e| e.to_string())?;
-        for file in ["Cargo.toml","Cargo.lock","src/main.rs","README.md"] {
+        for file in ["Cargo.toml","Cargo.lock","src/main.rs","README.md","arithmetic/Cargo.toml","arithmetic/src/lib.rs"] {
             let output = Command::new("git").current_dir(&self.root).args(["show",&format!("{revision}:{file}")]).output().map_err(|e| e.to_string())?;
             if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).into_owned()); }
             let destination = target.join(file);
@@ -94,7 +110,7 @@ pub fn run_package(root: &Path, revision: &str, args: &[String]) -> Result<Value
     let metadata = cargo(root,&["metadata","--locked","--offline","--format-version","1"])?;
     cargo(root,&["build","--locked","--offline"])?;
     let binary = root.join("target/debug/reconcile");
-    let output = execute(Command::new(&binary).current_dir(root).args(args),4096,Duration::from_secs(10),&AtomicBool::new(false)).map_err(|e| e.to_string())?;
+    let output = execute(Command::new(&binary).current_dir(root).env_clear().args(args),4096,Duration::from_secs(10),&AtomicBool::new(false)).map_err(|e| e.to_string())?;
     if output.exit_code != 0 { return Err(output.stderr); }
     Ok(json!({"source_revision":revision,"lock_sha256":digest(&root.join("Cargo.lock"))?,"binary_sha256":digest(&binary)?,"dependencies":serde_json::from_str::<Value>(&metadata).map_err(|e| e.to_string())?,"args":args,"stdout":output.stdout,"exit_code":output.exit_code}))
 }
@@ -107,21 +123,25 @@ pub fn demo() -> Result<(), String> {
 
 pub fn demo_at(durable: &Path) -> Result<(), String> {
     use crate::{controller::run_with_store, context::ContextConfig, model::FakeModel, store::JsonlStore, types::{Decision,Session,RunStatus}};
+    fs::create_dir_all(durable).map_err(|e|e.to_string())?;
+    let durable = durable.canonicalize().map_err(|e|e.to_string())?;
     let mut store = LimbStore::init(&durable.join("limbs"))?;
     let policy = LimbPolicy { revision:store.revision()?,morph:true,generated_code:true };
     let computer = tempfile::tempdir().map_err(|e| e.to_string())?;
     let local = LocalComputer::new(computer.path()).map_err(|e| e.to_string())?;
     let files = [
-        ("Cargo.toml","[package]\nname = \"reconcile\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
-        ("Cargo.lock","version = 4\n\n[[package]]\nname = \"reconcile\"\nversion = \"0.1.0\"\n"),
-        ("src/main.rs","fn main() { let a = std::env::args().nth(1).unwrap(); let (expected, actual) = a.split_once(',').unwrap(); println!(\"{}\", actual.parse::<i64>().unwrap() - expected.parse::<i64>().unwrap()); }\n"),
+        ("Cargo.toml","[package]\nname = \"reconcile\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\narithmetic = { path = \"arithmetic\" }\n"),
+        ("Cargo.lock","version = 4\n\n[[package]]\nname = \"arithmetic\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"reconcile\"\nversion = \"0.1.0\"\ndependencies = [\n \"arithmetic\",\n]\n"),
+        ("src/main.rs","fn main() { let a = std::env::args().nth(1).unwrap(); let (expected, actual) = a.split_once(',').unwrap(); println!(\"{}\", arithmetic::difference(expected.parse().unwrap(), actual.parse().unwrap()).unwrap()); }\n"),
         ("README.md","Discrepancy in cents: reconcile expected,actual\n"),
+        ("arithmetic/Cargo.toml","[package]\nname = \"arithmetic\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("arithmetic/src/lib.rs","pub fn difference(expected: i64, actual: i64) -> Option<i64> { actual.checked_sub(expected) }\n#[test] fn signed() { assert_eq!(difference(-10,-15),Some(-5)); }\n"),
     ];
     let mut decisions: Vec<_> = files.iter().enumerate().map(|(i,(path,content))| Decision::tool_call(format!("w{i}"),"write_file",json!({"path":path,"content":content}))).collect();
     decisions.push(Decision::tool_call("publish","publish",json!({})));
     decisions.push(Decision::final_answer("Candidate retained"));
     let mut model = FakeModel::from_decisions(decisions);
-    let mut session = Session::new("develop","Develop reconciliation package",8);
+    let mut session = Session::new("develop","Develop reconciliation package",10);
     let mut journal = JsonlStore::new(durable.join("development.jsonl")).map_err(|e|e.to_string())?;
     let mut published = None;
     let status = run_with_store(&mut session,&mut model,&[],&ContextConfig::default(),&mut journal,|name,args| match name {
@@ -152,4 +172,13 @@ pub fn demo_at(durable: &Path) -> Result<(), String> {
     if status != RunStatus::Completed || evidence["stdout"].as_str().map(str::trim)!=Some("-5") || store.revision()? != revision { return Err("held-out verification failed".into()); }
     println!("{}",serde_json::to_string_pretty(&evidence).map_err(|e|e.to_string())?);
     Ok(())
+}
+
+/// Reuse a committed capability in a fresh execution directory.
+pub fn invoke(repository: &Path, revision: &str, input: String) -> Result<Value,String> {
+    let store = LimbStore::open(repository)?;
+    let computer = tempfile::tempdir().map_err(|e|e.to_string())?;
+    let package = computer.path().join("package");
+    store.restore(revision,&package)?;
+    run_package(&package,revision,&[input])
 }

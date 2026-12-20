@@ -127,7 +127,7 @@ where
                 session,
                 &mut store,
                 EventKind::Status,
-                serde_json::json!({ "status": "BudgetExhausted" }),
+                serde_json::json!({ "status": "BudgetExhausted", "budget": session.budget }),
             );
             return session.status;
         }

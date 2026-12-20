@@ -256,6 +256,8 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                     }
                     turn.observation = Some(obs);
                     session.turns.push(turn);
+                } else if modern {
+                    return Err(StoreError::CorruptLog("Result without pending decision".into()));
                 }
             }
             EventKind::Status => {

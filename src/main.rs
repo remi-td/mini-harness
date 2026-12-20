@@ -87,6 +87,8 @@ enum Commands {
     Eval,
     #[command(hide = true)]
     Worker,
+    /// Rebuild and invoke a trusted pinned reconciliation package.
+    Invoke { repository: PathBuf, revision: String, input: String },
     /// Retain and rebuild a trusted reconciliation package.
     Limbs {
         /// New directory for retained source and journals.
@@ -123,6 +125,9 @@ fn main() {
         }
         Commands::Limbs { durable } => { if let Err(e) = match durable { Some(path) => mini_harness::limbs::demo_at(&path), None => mini_harness::limbs::demo() } { eprintln!("{e}"); std::process::exit(1); } }
         Commands::Worker => { if let Err(e) = mini_harness::ssh::worker() { eprintln!("{e}"); std::process::exit(1); } }
+        Commands::Invoke { repository, revision, input } => {
+            match mini_harness::limbs::invoke(&repository,&revision,input) { Ok(evidence) => println!("{evidence}"), Err(e) => { eprintln!("{e}"); std::process::exit(1); } }
+        }
         Commands::Eval => {
             println!("Running mini-harness benchmark evaluation...");
             let report = run_evaluation();
