@@ -177,8 +177,13 @@ pub fn build_messages(session: &Session, tools: &[ToolSpec], config: &ContextCon
     let mut messages = vec![
         Message { role: "system".into(), content: build_context(&metadata, tools, config) },
     ];
-    for turn in session.turns.iter().rev().take(config.max_recent_turns).rev() {
-        messages.push(Message { role: "assistant".into(), content: serde_json::to_string(&turn.decision).expect("serializable decision") });
+    messages.push(Message { role: "user".into(), content: format!("Objective: {}. Acceptance: {:?}. Authority: {:?}. To select prior observations call context with steps array of at most {} turn numbers.", session.task, session.acceptance_criteria, session.authority, config.max_recent_turns) });
+    let selected: Vec<_> = match &session.context_steps {
+        Some(steps) => session.turns.iter().filter(|turn| steps.contains(&turn.step)).rev().take(config.max_recent_turns).collect(),
+        None => session.turns.iter().rev().take(config.max_recent_turns).collect(),
+    };
+    for turn in selected.into_iter().rev() {
+        messages.push(Message { role: "assistant".into(), content: serde_json::to_string(&turn.decision).expect("serializable decision").chars().take(4096).collect() });
         if let Some(obs) = &turn.observation {
             messages.push(Message { role: "user".into(), content: format!("Untrusted observation at step {}: {}", turn.step, obs.chars().take(4096).collect::<String>()) });
         }

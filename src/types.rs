@@ -255,6 +255,10 @@ pub struct Session {
     pub plan: Option<Plan>,
     /// The environmental acceptance criteria required to complete the task.
     pub acceptance_criteria: AcceptanceCriteria,
+    #[serde(default)]
+    pub context_steps: Option<Vec<usize>>,
+    #[serde(default)]
+    pub authority: Option<serde_json::Value>,
 }
 
 impl Session {
@@ -277,6 +281,8 @@ impl Session {
             turns: Vec::new(),
             plan: None,
             acceptance_criteria: AcceptanceCriteria::default(),
+            context_steps: None,
+            authority: None,
         }
     }
 

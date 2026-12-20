@@ -104,7 +104,7 @@ where
 {
     // Record initial Task declaration event if fresh session
     if session.events.len() == 1 && session.status == RunStatus::Running {
-        session.events[0].payload = serde_json::json!({"task":session.task,"id":session.id,"budget":session.budget,"acceptance":session.acceptance_criteria,"plan":session.plan});
+        session.events[0].payload = serde_json::json!({"task":session.task,"id":session.id,"budget":session.budget,"acceptance":session.acceptance_criteria,"plan":session.plan,"authority":session.authority,"context_steps":session.context_steps});
         if let Some(task_event) = session.events.first() {
             if task_event.kind == EventKind::Task {
                 if let Some(ref mut s) = store {
@@ -146,6 +146,11 @@ where
 
         if session.status != RunStatus::Running { return session.status; }
         session.budget.increment_step();
+        if cancellation.load(std::sync::atomic::Ordering::Relaxed) {
+            session.status = RunStatus::Failed;
+            record_event(session, &mut store, EventKind::Status, serde_json::json!({"status":"Failed","reason":"cancelled","budget":session.budget}));
+            return session.status;
+        }
         let step = session.budget.current_step;
 
         match decision_res {
@@ -236,7 +241,10 @@ where
                     serde_json::json!({
                         "call_id": call_id,
                         "observation": &observation,
-                        "is_error": is_error
+                        "is_error": is_error,
+                        "budget": session.budget,
+                        "plan": session.plan,
+                        "context_steps": session.context_steps
                     }),
                 );
 
@@ -268,7 +276,7 @@ where
             }
             Err(ModelError::Configuration(_) | ModelError::ExhaustedOutputs) => {
                 session.status = RunStatus::Failed;
-                record_event(session, &mut store, EventKind::Status, serde_json::json!({"status":"Failed"}));
+                record_event(session, &mut store, EventKind::Status, serde_json::json!({"status":"Failed","budget":session.budget}));
                 return session.status;
             }
         }
@@ -347,12 +355,26 @@ pub(crate) fn run_child<M: Model, C: Computer>(
     depth: usize, cancellation: &std::sync::atomic::AtomicBool,
 ) -> RunStatus {
     let criteria = session.acceptance_criteria.clone();
+    let mut sorted_caps = granted_caps.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>();
+    sorted_caps.sort();
+    let authority = serde_json::json!({"capabilities":sorted_caps,"workspace":computer.root(),"depth":depth});
+    if session.authority.as_ref().is_some_and(|saved| saved != &authority) {
+        session.status = RunStatus::Failed;
+        return session.status;
+    }
+    session.authority = Some(authority);
     let mut children = crate::delegation::Children::new(store.path().with_extension("children"), depth);
     run_loop(
         session, model, registry.specs(), context_cfg, Some(store),
         |session, model, name, args| {
             if matches!(name, "spawn" | "launch_harness" | "status" | "join" | "cancel") {
                 children.dispatch(session, model, name, args, granted_caps)
+            } else if name == "context" {
+                let steps = args["steps"].as_array().ok_or("steps must be an array")?;
+                if steps.len() > context_cfg.max_recent_turns { return Err("context view exceeds limit".into()); }
+                let selected = steps.iter().map(|s| s.as_u64().and_then(|n|usize::try_from(n).ok()).filter(|n| session.turns.iter().any(|t|t.step == *n)).ok_or("unknown step")).collect::<Result<Vec<_>,_>>()?;
+                session.context_steps = Some(selected);
+                Ok("Context view updated".into())
             } else {
                 registry.dispatch_with_plan(name, args, granted_caps, computer, &mut session.plan).map_err(|e| e.to_string())
             }

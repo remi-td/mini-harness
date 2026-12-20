@@ -183,6 +183,8 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
         session.budget = serde_json::from_value(first_event.payload["budget"].clone()).map_err(StoreError::Serialization)?;
         session.acceptance_criteria = serde_json::from_value(first_event.payload["acceptance"].clone()).map_err(StoreError::Serialization)?;
         session.plan = serde_json::from_value(first_event.payload["plan"].clone()).map_err(StoreError::Serialization)?;
+        session.authority = first_event.payload.get("authority").filter(|v| !v.is_null()).cloned();
+        session.context_steps = serde_json::from_value(first_event.payload["context_steps"].clone()).map_err(StoreError::Serialization)?;
     }
     session.events = events.to_vec();
     session.turns.clear();
@@ -236,6 +238,15 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                     session.budget.record_failure();
                 }
 
+                if let Some(budget) = event.payload.get("budget") {
+                    session.budget = serde_json::from_value(budget.clone()).map_err(StoreError::Serialization)?;
+                }
+                if let Some(plan) = event.payload.get("plan") {
+                    session.plan = serde_json::from_value(plan.clone()).map_err(StoreError::Serialization)?;
+                }
+                if let Some(steps) = event.payload.get("context_steps") {
+                    session.context_steps = serde_json::from_value(steps.clone()).map_err(StoreError::Serialization)?;
+                }
                 // Attach observation to the pending turn and commit it to session turns
                 if let Some(mut turn) = current_turn.take() {
                     if let Decision::ToolCall { call_id, .. } = &turn.decision {
@@ -248,6 +259,9 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                 }
             }
             EventKind::Status => {
+                if let Some(budget) = event.payload.get("budget") {
+                    session.budget = serde_json::from_value(budget.clone()).map_err(StoreError::Serialization)?;
+                }
                 if let Some(status_val) = event.payload.get("status") {
                     if let Ok(status) = serde_json::from_value::<RunStatus>(status_val.clone()) {
                         session.status = status;
@@ -264,6 +278,6 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
     }
 
     // A decision with no recorded result may have changed the environment.
-    if current_turn.is_some() { session.status = RunStatus::Failed; }
+    if current_turn.is_some() || (modern && session.status == RunStatus::Running && session.turns.iter().any(|t| matches!(&t.decision, Decision::Final{..}) || matches!(&t.decision, Decision::ToolCall{name,..} if name=="spawn" || name=="launch_harness"))) { session.status = RunStatus::Failed; }
     Ok(session)
 }

@@ -82,7 +82,7 @@ impl std::error::Error for ComputerError {}
 /// Bounded standard execution output from running a process in the sandbox.
 ///
 /// Prevents large stdout/stderr streams from blowing out LLM token context limits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommandOutput {
     /// OS process exit code (0 indicates success).
     pub exit_code: i32,
@@ -425,4 +425,13 @@ impl Computer for LocalComputer {
     fn root(&self) -> &Path {
         &self.root
     }
+}
+
+impl Computer for Box<dyn Computer> {
+    fn root(&self) -> &Path { (**self).root() }
+    fn read_file(&self,p:&str,s:Option<usize>,e:Option<usize>) -> Result<String,ComputerError> { (**self).read_file(p,s,e) }
+    fn search_text(&self,q:&str,p:Option<&str>) -> Result<String,ComputerError> { (**self).search_text(q,p) }
+    fn run_tests(&self,t:Option<&str>) -> Result<CommandOutput,ComputerError> { (**self).run_tests(t) }
+    fn write_file(&self,p:&str,c:&str) -> Result<(),ComputerError> { (**self).write_file(p,c) }
+    fn edit_file(&self,p:&str,t:&str,r:&str) -> Result<String,ComputerError> { (**self).edit_file(p,t,r) }
 }

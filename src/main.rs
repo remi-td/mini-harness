@@ -69,6 +69,12 @@ enum Commands {
         #[arg(long)]
         workspace: Option<PathBuf>,
 
+        /// Pre-provisioned isolated SSH worker (optional)
+        #[arg(long)]
+        ssh: Option<String>,
+        /// Allow Cargo tests on the pre-provisioned worker
+        #[arg(long, requires = "ssh")]
+        run_tests: bool,
         /// Maximum allowed loop turns
         #[arg(long, default_value_t = 8)]
         max_steps: usize,
@@ -79,6 +85,8 @@ enum Commands {
     },
     /// Run the 10-task benchmark evaluation suite
     Eval,
+    #[command(hide = true)]
+    Worker,
     /// Retain and rebuild a trusted reconciliation package.
     Limbs {
         /// New directory for retained source and journals.
@@ -109,11 +117,12 @@ fn main() {
             task,
             workspace,
             max_steps,
-            model,
+            model, ssh, run_tests,
         } => {
-            run_live_task(&task, workspace, max_steps, model);
+            run_live_task(&task, workspace, max_steps, model, ssh, run_tests);
         }
         Commands::Limbs { durable } => { if let Err(e) = match durable { Some(path) => mini_harness::limbs::demo_at(&path), None => mini_harness::limbs::demo() } { eprintln!("{e}"); std::process::exit(1); } }
+        Commands::Worker => { if let Err(e) = mini_harness::ssh::worker() { eprintln!("{e}"); std::process::exit(1); } }
         Commands::Eval => {
             println!("Running mini-harness benchmark evaluation...");
             let report = run_evaluation();
@@ -349,35 +358,40 @@ fn run_live_task(
     workspace_dir: Option<PathBuf>,
     max_steps: usize,
     model_override: Option<String>,
+    ssh: Option<String>,
+    run_tests: bool,
 ) {
     println!("=== Mini-Harness: Live Autonomous Execution ===");
     let temp_workspace = tempdir().expect("Failed to create temp workspace");
     let workspace = workspace_dir.unwrap_or_else(|| temp_workspace.path().to_path_buf());
 
-    let computer = match LocalComputer::new(&workspace) {
-        Ok(c) => c,
+    let computer: Box<dyn Computer> = match ssh {
+        Some(host) => Box::new(mini_harness::ssh::SshComputer::new(host).expect("invalid SSH host")),
+        None => match LocalComputer::new(&workspace) {
+        Ok(c) => Box::new(c),
         Err(e) => {
             eprintln!("Failed to initialize workspace computer at {:?}: {e}", workspace);
             std::process::exit(1);
         }
-    };
+    }};
 
-    println!("Workspace Sandbox: {:?}", computer.root());
+    println!("Workspace: {:?}", computer.root());
     println!("Task Goal        : {task_prompt}");
     println!("Budget Limit     : {max_steps} steps");
 
-    let audit_log = workspace.join("audit.jsonl");
+    let audit_dir = tempfile::tempdir().expect("audit directory").keep();
+    let audit_log = audit_dir.join("audit.jsonl");
     let mut store = JsonlStore::new(&audit_log).expect("Failed to create audit store");
 
     let registry = ToolRegistry::new();
-    let granted_caps = HashSet::from([
+    let mut granted_caps = HashSet::from([
         Capability::ReadFile,
         Capability::WriteFile,
         Capability::SearchText,
         Capability::EditFile,
         Capability::UpdatePlan,
-        Capability::RunTests,
     ]);
+    if run_tests { granted_caps.insert(Capability::RunTests); }
 
     let mut model = match OpenRouterModel::from_env(model_override) {
         Ok(m) => {

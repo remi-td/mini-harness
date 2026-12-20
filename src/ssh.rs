@@ -1,0 +1,56 @@
+//! SSH transport for a pre-provisioned worker. The remote administrator supplies
+//! the OS isolation and assigns MINI_HARNESS_WORKSPACE to the worker.
+use crate::{computer::{Computer, ComputerError, CommandOutput, LocalComputer}, process::execute_with_input};
+use serde_json::{json, Value};
+use std::{io::{Read, Write}, path::Path, process::Command, sync::atomic::AtomicBool, time::Duration};
+
+pub struct SshComputer { host: String }
+
+impl SshComputer {
+    pub fn new(host: String) -> Result<Self, ComputerError> {
+        if host.is_empty() || host.starts_with('-') || !host.bytes().all(|c| c.is_ascii_alphanumeric() || b"@.-_:".contains(&c)) {
+            return Err(ComputerError::CommandDisallowed("invalid SSH host".into()));
+        }
+        Ok(Self { host })
+    }
+
+    fn call<T: serde::de::DeserializeOwned>(&self, request: Value) -> Result<T, ComputerError> {
+        let bytes = serde_json::to_vec(&request).map_err(|e| ComputerError::Io(e.to_string()))?;
+        let output = execute_with_input(Command::new("ssh").args(["-o","BatchMode=yes","-o","ConnectTimeout=10",&self.host,"mini-harness worker"]), 64*1024, Duration::from_secs(75), &AtomicBool::new(false), Some(&bytes)).map_err(|e| ComputerError::Io(e.to_string()))?;
+        if output.exit_code != 0 || output.truncated { return Err(ComputerError::Io(format!("remote operation unresolved: {}",output.stderr))); }
+        let answer: Result<T,String> = serde_json::from_str(&output.stdout).map_err(|e| ComputerError::Io(e.to_string()))?;
+        answer.map_err(ComputerError::Io)
+    }
+}
+impl Computer for SshComputer {
+    fn root(&self) -> &Path { Path::new("remote-workspace") }
+    fn read_file(&self,path:&str,start_line:Option<usize>,end_line:Option<usize>) -> Result<String,ComputerError> { self.call(json!({"op":"read","path":path,"start":start_line,"end":end_line})) }
+    fn write_file(&self,path:&str,content:&str) -> Result<(),ComputerError> { self.call(json!({"op":"write","path":path,"content":content})) }
+    fn search_text(&self,query:&str,subpath:Option<&str>) -> Result<String,ComputerError> { self.call(json!({"op":"search","query":query,"path":subpath})) }
+    fn edit_file(&self,path:&str,target:&str,replacement:&str) -> Result<String,ComputerError> { self.call(json!({"op":"edit","path":path,"target":target,"replacement":replacement})) }
+    fn run_tests(&self,target:Option<&str>) -> Result<CommandOutput,ComputerError> { self.call(json!({"op":"test","target":target})) }
+}
+
+/// Fixed remote command; all model-provided argument bytes travel over stdin.
+pub fn worker() -> Result<(),String> {
+    let root = std::env::var("MINI_HARNESS_WORKSPACE").map_err(|_| "worker requires an assigned workspace")?;
+    let computer = LocalComputer::new(root).map_err(|e|e.to_string())?;
+    let mut input = Vec::new();
+    std::io::stdin().take(1024*1024+1).read_to_end(&mut input).map_err(|e|e.to_string())?;
+    if input.len()>1024*1024 { return Err("request too large".into()); }
+    let request: Value = serde_json::from_slice(&input).map_err(|e|e.to_string())?;
+    let arg = |key: &str| request[key].as_str().ok_or_else(|| format!("missing {key}"));
+    let result: Result<Value,String> = (|| {
+        let encode = |r: Result<String,ComputerError>| r.map(|s| json!(s)).map_err(|e|e.to_string());
+        match arg("op")? {
+            "read" => encode(computer.read_file(arg("path")?,request["start"].as_u64().map(|n|n as usize),request["end"].as_u64().map(|n|n as usize))),
+            "write" => computer.write_file(arg("path")?,arg("content")?).map(|_|Value::Null).map_err(|e|e.to_string()),
+            "search" => encode(computer.search_text(arg("query")?,request["path"].as_str())),
+            "edit" => encode(computer.edit_file(arg("path")?,arg("target")?,arg("replacement")?)),
+            "test" => computer.run_tests(request["target"].as_str()).map(|r|json!(r)).map_err(|e|e.to_string()),
+            _ => Err("unsupported operation".into()),
+        }
+    })();
+    let bytes = serde_json::to_vec(&result).map_err(|e|e.to_string())?;
+    std::io::stdout().write_all(&bytes).map_err(|e|e.to_string())
+}

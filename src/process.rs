@@ -1,7 +1,7 @@
 //! Bounded subprocess execution for trusted local fixtures.
 //! Production containment must be supplied by the execution environment.
 use crate::computer::CommandOutput;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,13 +23,21 @@ fn drain(mut pipe: impl Read, limit: usize) -> io::Result<(String, bool)> {
 
 /// Retain bounded output while continuously draining both pipes.
 pub fn execute(command: &mut Command, limit: usize, timeout: Duration, cancel: &AtomicBool) -> io::Result<CommandOutput> {
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    execute_with_input(command, limit, timeout, cancel, None)
+}
+
+pub fn execute_with_input(command: &mut Command, limit: usize, timeout: Duration, cancel: &AtomicBool, input: Option<&[u8]>) -> io::Result<CommandOutput> {
+    command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     let mut child = command.spawn()?;
     let pid = child.id();
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let started = Instant::now();
+    let stdin = child.stdin.take();
     std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if let (Some(mut pipe), Some(bytes)) = (stdin,input) { let _ = pipe.write_all(bytes); }
+        });
         let out = scope.spawn(|| drain(stdout, limit));
         let err = scope.spawn(|| drain(stderr, limit));
         let mut interrupted = false;
@@ -46,6 +54,7 @@ pub fn execute(command: &mut Command, limit: usize, timeout: Duration, cancel: &
         };
         // Terminate leftover processes holding the pipe open.
         kill_group(pid);
+        let _ = writer.join();
         let (stdout, a) = out.join().map_err(|_| io::Error::other("stdout reader panicked"))??;
         let (stderr, b) = err.join().map_err(|_| io::Error::other("stderr reader panicked"))??;
         Ok(CommandOutput {
