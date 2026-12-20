@@ -167,6 +167,14 @@ impl LocalComputer {
     ///    directory exists and is inside `root`.
     pub fn safe_resolve(&self, relative: &str) -> Result<PathBuf, ComputerError> {
         let path = Path::new(relative);
+        let mut checking = self.root.clone();
+        let relative_path = if path.is_absolute() { path.strip_prefix(&self.root).unwrap_or(path) } else { path };
+        for part in relative_path.components() {
+            checking.push(part);
+            if fs::symlink_metadata(&checking).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(ComputerError::PathEscape(relative.to_string()));
+            }
+        }
 
         // Reject absolute paths that don't belong to root, or paths containing ParentDir (..)
         if (path.is_absolute() && !path.starts_with(&self.root))
@@ -299,6 +307,7 @@ impl Computer for LocalComputer {
             if let Ok(entries) = fs::read_dir(current) {
                 for entry in entries.flatten() {
                     let path = entry.path();
+                    if entry.file_type().map_or(true, |kind| kind.is_symlink()) { continue; }
                     if path.is_dir() {
                         queue.push(path);
                     } else if path.is_file() {
@@ -350,20 +359,16 @@ impl Computer for LocalComputer {
             cmd.arg(t);
         }
 
-        let output = cmd.output().map_err(|e| ComputerError::Io(e.to_string()))?;
-
-        let stdout_raw = String::from_utf8_lossy(&output.stdout);
-        let stderr_raw = String::from_utf8_lossy(&output.stderr);
-
-        let (stdout_bounded, trunc1) = self.bound_output(&stdout_raw);
-        let (stderr_bounded, trunc2) = self.bound_output(&stderr_raw);
-
-        Ok(CommandOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: stdout_bounded,
-            stderr: stderr_bounded,
-            truncated: trunc1 || trunc2,
-        })
+        let mut output = crate::process::execute(
+            &mut cmd, self.max_output_bytes, std::time::Duration::from_secs(60),
+            &std::sync::atomic::AtomicBool::new(false),
+        ).map_err(|e| ComputerError::Io(e.to_string()))?;
+        let (stdout, a) = self.bound_output(&output.stdout);
+        let (stderr, b) = self.bound_output(&output.stderr);
+        output.stdout = stdout;
+        output.stderr = stderr;
+        output.truncated |= a || b;
+        Ok(output)
     }
 
     /// Writes raw content to a file, creating any required parent directories automatically.
