@@ -141,14 +141,7 @@ impl LocalComputer {
     /// Create a new `LocalComputer` anchored at `root` with standard default quotas
     /// (4096 bytes, 100 lines max output per command).
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
-        let root = root.into();
-        fs::create_dir_all(&root)?;
-        let canonical_root = root.canonicalize()?;
-        Ok(Self {
-            root: canonical_root,
-            max_output_bytes: 4096,
-            max_output_lines: 100,
-        })
+        Self::with_limits(root, 4096, 100)
     }
 
     /// Create a new `LocalComputer` with custom output quota limits.
@@ -267,7 +260,7 @@ impl Computer for LocalComputer {
         end_line: Option<usize>,
     ) -> Result<String, ComputerError> {
         let resolved = self.safe_resolve(path)?;
-        if !resolved.exists() || !resolved.is_file() {
+        if !resolved.is_file() {
             return Err(ComputerError::FileNotFound(path.to_string()));
         }
 
@@ -315,8 +308,7 @@ impl Computer for LocalComputer {
                                     let rel = path
                                         .strip_prefix(&self.root)
                                         .unwrap_or(&path)
-                                        .display()
-                                        .to_string();
+                                        .display();
                                     matches.push(format!("{rel}:{}: {line}", line_idx + 1));
                                     if matches.len() >= self.max_output_lines {
                                         break 'search;
@@ -396,7 +388,7 @@ impl Computer for LocalComputer {
     ///   the edit is rejected as ambiguous, forcing the model to provide more context.
     fn edit_file(&self, path: &str, target: &str, replacement: &str) -> Result<String, ComputerError> {
         let resolved = self.safe_resolve(path)?;
-        if !resolved.exists() || !resolved.is_file() {
+        if !resolved.is_file() {
             return Err(ComputerError::FileNotFound(path.to_string()));
         }
 

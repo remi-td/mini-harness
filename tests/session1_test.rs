@@ -17,14 +17,8 @@ fn test_controller_drives_turns_and_reaches_completion() {
     let mut session = Session::new("test-1", "Inspect service status", 4);
 
     let decisions = vec![
-        Decision::ToolCall {
-            call_id: "call-1".to_string(),
-            name: "read_file".to_string(),
-            arguments: serde_json::json!({ "path": "status.txt" }),
-        },
-        Decision::Final {
-            text: "Service is healthy.".to_string(),
-        },
+        Decision::tool_call("call-1", "read_file", serde_json::json!({ "path": "status.txt" })),
+        Decision::final_answer("Service is healthy."),
     ];
 
     let mut model = FakeModel::from_decisions(decisions);
@@ -59,21 +53,9 @@ fn test_budget_exhaustion_stops_run() {
 
     // Model wants to call tool 5 times, but budget is restricted to 2 steps
     let decisions = vec![
-        Decision::ToolCall {
-            call_id: "c1".to_string(),
-            name: "ping".to_string(),
-            arguments: serde_json::json!({}),
-        },
-        Decision::ToolCall {
-            call_id: "c2".to_string(),
-            name: "ping".to_string(),
-            arguments: serde_json::json!({}),
-        },
-        Decision::ToolCall {
-            call_id: "c3".to_string(),
-            name: "ping".to_string(),
-            arguments: serde_json::json!({}),
-        },
+        Decision::tool_call("c1", "ping", serde_json::json!({})),
+        Decision::tool_call("c2", "ping", serde_json::json!({})),
+        Decision::tool_call("c3", "ping", serde_json::json!({})),
     ];
 
     let mut model = FakeModel::from_decisions(decisions);
@@ -115,12 +97,7 @@ fn test_malformed_json_recovery_without_crashing() {
 fn test_parse_decision_strips_markdown_fences() {
     let raw_fenced = "Here is my decision:\n```json\n{\"type\":\"final\",\"text\":\"fenced answer\"}\n```\nHope that helps!";
     let decision = mini_harness::model::parse_decision(raw_fenced).unwrap();
-    assert_eq!(
-        decision,
-        Decision::Final {
-            text: "fenced answer".to_string()
-        }
-    );
+    assert_eq!(decision, Decision::final_answer("fenced answer"));
 }
 
 /// Verifies Stage 3 normalization: accommodating varied LLM formats:
@@ -132,34 +109,15 @@ fn test_parse_decision_normalizes_flexible_llm_schemas() {
     // 1. Implicit tool_call omitting "type": "tool_call"
     let raw_implicit = r#"{"name": "read_file", "arguments": {"path": "main.rs"}}"#;
     let d1 = mini_harness::model::parse_decision(raw_implicit).unwrap();
-    assert_eq!(
-        d1,
-        Decision::ToolCall {
-            call_id: "c1".to_string(),
-            name: "read_file".to_string(),
-            arguments: serde_json::json!({ "path": "main.rs" }),
-        }
-    );
+    assert_eq!(d1, Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "main.rs" })));
 
     // 2. OpenAI style tool_calls array
     let raw_openai = r#"{"tool_calls": [{"id": "call_99", "function": {"name": "write_file", "arguments": "{\"path\":\"a.txt\",\"content\":\"hi\"}"}}]}"#;
     let d2 = mini_harness::model::parse_decision(raw_openai).unwrap();
-    assert_eq!(
-        d2,
-        Decision::ToolCall {
-            call_id: "call_99".to_string(),
-            name: "write_file".to_string(),
-            arguments: serde_json::json!({ "path": "a.txt", "content": "hi" }),
-        }
-    );
+    assert_eq!(d2, Decision::tool_call("call_99", "write_file", serde_json::json!({ "path": "a.txt", "content": "hi" })));
 
     // 3. Implicit final answer with content
     let raw_content = r#"{"content": "Completed successfully!"}"#;
     let d3 = mini_harness::model::parse_decision(raw_content).unwrap();
-    assert_eq!(
-        d3,
-        Decision::Final {
-            text: "Completed successfully!".to_string()
-        }
-    );
+    assert_eq!(d3, Decision::final_answer("Completed successfully!"));
 }

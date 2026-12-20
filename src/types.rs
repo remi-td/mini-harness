@@ -9,6 +9,7 @@
 //! - The **model** is a pure, untrusted proposal generator ($f(\text{context}) \to \text{Decision}$).
 //! - All state, budgets, capabilities, and historical records live strictly **outside** the model.
 
+use crate::computer::Computer;
 use crate::plan::Plan;
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +49,28 @@ pub enum Decision {
     },
 }
 
+impl Decision {
+    /// Convenient constructor for a `ToolCall` decision.
+    pub fn tool_call(
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: serde_json::Value,
+    ) -> Self {
+        Self::ToolCall {
+            call_id: call_id.into(),
+            name: name.into(),
+            arguments,
+        }
+    }
+
+    /// Convenient constructor for a `Final` decision.
+    pub fn final_answer(text: impl Into<String>) -> Self {
+        Self::Final {
+            text: text.into(),
+        }
+    }
+}
+
 /// The lifecycle status of an agent run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunStatus {
@@ -81,12 +104,7 @@ pub struct Budget {
 impl Budget {
     /// Creates a budget with default limits (3 allowable failures).
     pub fn new(max_steps: usize) -> Self {
-        Self {
-            max_steps,
-            current_step: 0,
-            max_tool_failures: 3,
-            failure_count: 0,
-        }
+        Self::with_limits(max_steps, 3)
     }
 
     /// Creates a budget with custom step and failure limits.
@@ -187,6 +205,30 @@ pub enum AcceptanceCriteria {
     },
     /// Task is only complete if the workspace test suite passes with exit code 0.
     TestsMustPass,
+}
+
+impl AcceptanceCriteria {
+    /// Objectively verifies whether the acceptance criteria are met against the given computer.
+    pub fn verify(&self, computer: &impl Computer) -> Result<(), String> {
+        match self {
+            Self::None => Ok(()),
+            Self::FileContains { path, expected } => match computer.read_file(path, None, None) {
+                Ok(content) if content.contains(expected) => Ok(()),
+                Ok(_) => Err(format!(
+                    "Acceptance criteria failed: file '{path}' does not contain expected substring '{expected}'"
+                )),
+                Err(e) => Err(format!("Acceptance criteria failed: {e}")),
+            },
+            Self::TestsMustPass => match computer.run_tests(None) {
+                Ok(out) if out.exit_code == 0 => Ok(()),
+                Ok(out) => Err(format!(
+                    "Acceptance criteria failed: tests exited with code {}. Stderr: {}",
+                    out.exit_code, out.stderr
+                )),
+                Err(e) => Err(format!("Acceptance criteria failed: {e}")),
+            },
+        }
+    }
 }
 
 /// The canonical state aggregate of an agentic session.

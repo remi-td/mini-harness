@@ -229,13 +229,9 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                 }
             }
             EventKind::Status => {
-                if let Some(status_str) = event.payload.get("status").and_then(|v| v.as_str()) {
-                    match status_str {
-                        "Completed" => session.status = RunStatus::Completed,
-                        "Failed" => session.status = RunStatus::Failed,
-                        "BudgetExhausted" => session.status = RunStatus::BudgetExhausted,
-                        "Running" => session.status = RunStatus::Running,
-                        _ => {}
+                if let Some(status_val) = event.payload.get("status") {
+                    if let Ok(status) = serde_json::from_value::<RunStatus>(status_val.clone()) {
+                        session.status = status;
                     }
                 }
             }

@@ -55,7 +55,26 @@ pub struct PlanItem {
     /// Current execution state in the checklist lifecycle.
     pub status: ItemStatus,
     /// Explicit, verifiable condition required to consider this milestone complete.
+    #[serde(default)]
     pub acceptance: Option<String>,
+}
+
+impl PlanItem {
+    /// Creates a new plan item with pending status and no initial acceptance criteria.
+    pub fn new(id: impl Into<String>, title: impl Into<String>, status: ItemStatus) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            status,
+            acceptance: None,
+        }
+    }
+
+    /// Attaches an explicit acceptance criterion to this plan milestone.
+    pub fn with_acceptance(mut self, acceptance: impl Into<String>) -> Self {
+        self.acceptance = Some(acceptance.into());
+        self
+    }
 }
 
 /// A structured collection of milestones representing an agent's active execution plan.
@@ -66,11 +85,6 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Creates an empty plan with no items.
-    pub fn new() -> Self {
-        Self { items: Vec::new() }
-    }
-
     /// Replaces the current checklist items with a new set of items.
     ///
     /// Invoked whenever the model calls the `update_plan` tool.
@@ -87,6 +101,7 @@ impl Plan {
             return "No active plan.".to_string();
         }
 
+        use std::fmt::Write;
         let mut out = String::new();
         for item in &self.items {
             let status_icon = match item.status {
@@ -96,12 +111,9 @@ impl Plan {
                 ItemStatus::Blocked => "[!]",
                 ItemStatus::Failed => "[-]",
             };
-            out.push_str(&format!(
-                "  {} {}: {} ({:?})\n",
-                status_icon, item.id, item.title, item.status
-            ));
+            let _ = writeln!(out, "  {} {}: {} ({:?})", status_icon, item.id, item.title, item.status);
             if let Some(acc) = &item.acceptance {
-                out.push_str(&format!("      Criterion: {acc}\n"));
+                let _ = writeln!(out, "      Criterion: {acc}");
             }
         }
         out

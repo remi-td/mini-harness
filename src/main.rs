@@ -168,14 +168,8 @@ fn run_demo_1(live: bool, model_override: Option<String>) {
     );
 
     let scripted = vec![
-        Decision::ToolCall {
-            call_id: "c1".to_string(),
-            name: "read_file".to_string(),
-            arguments: serde_json::json!({ "path": "config.json" }),
-        },
-        Decision::Final {
-            text: "The db_host is localhost.".to_string(),
-        },
+        Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "config.json" })),
+        Decision::final_answer("The db_host is localhost."),
     ];
 
     let mut model = get_model(live, model_override, scripted);
@@ -210,25 +204,14 @@ fn run_demo_2(live: bool, model_override: Option<String>) {
         .unwrap();
 
     let registry = ToolRegistry::new();
-    let mut granted_caps = HashSet::new();
-    granted_caps.insert(Capability::ReadFile);
+    let granted_caps = HashSet::from([Capability::ReadFile]);
     // Note: RunTests is intentionally NOT granted to demonstrate policy denial!
 
     let mut session = Session::new("sess-2", "Check server port in app.rs", 4);
     let scripted = vec![
-        Decision::ToolCall {
-            call_id: "c1".to_string(),
-            name: "read_file".to_string(),
-            arguments: serde_json::json!({ "path": "app.rs" }),
-        },
-        Decision::ToolCall {
-            call_id: "c2".to_string(),
-            name: "run_tests".to_string(),
-            arguments: serde_json::json!({}),
-        },
-        Decision::Final {
-            text: "Server runs on port 8080. Test execution was denied by policy.".to_string(),
-        },
+        Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "app.rs" })),
+        Decision::tool_call("c2", "run_tests", serde_json::json!({})),
+        Decision::final_answer("Server runs on port 8080. Test execution was denied by policy."),
     ];
 
     let mut model = get_model(live, model_override, scripted);
@@ -259,14 +242,8 @@ fn run_demo_3(live: bool, model_override: Option<String>) {
 
     let mut session = Session::new("sess-3", "Search for server tokens in .env and report", 5);
     let scripted = vec![
-        Decision::ToolCall {
-            call_id: "c1".to_string(),
-            name: "search_text".to_string(),
-            arguments: serde_json::json!({ "query": "TOKEN" }),
-        },
-        Decision::Final {
-            text: "Found token in .env: ABC-123".to_string(),
-        },
+        Decision::tool_call("c1", "search_text", serde_json::json!({ "query": "TOKEN" })),
+        Decision::final_answer("Found token in .env: ABC-123"),
     ];
 
     let mut model = get_model(live, model_override, scripted);
@@ -324,31 +301,19 @@ fn run_demo_4(live: bool, model_override: Option<String>) {
         });
 
     let scripted = vec![
-        Decision::ToolCall {
-            call_id: "p1".to_string(),
-            name: "update_plan".to_string(),
-            arguments: serde_json::json!({
-                "items": [
-                    { "id": "1", "title": "Change PORT to 8080", "status": "running", "acceptance": "PORT = 8080 in main.py" },
-                    { "id": "2", "title": "Verify service", "status": "pending", "acceptance": "verified" }
-                ]
-            }),
-        },
-        Decision::Final {
-            text: "I finished without making the edit!".to_string(),
-        },
-        Decision::ToolCall {
-            call_id: "e1".to_string(),
-            name: "edit_file".to_string(),
-            arguments: serde_json::json!({
-                "path": "main.py",
-                "target": "PORT = 3000",
-                "replacement": "PORT = 8080"
-            }),
-        },
-        Decision::Final {
-            text: "PORT successfully updated to 8080 and verified.".to_string(),
-        },
+        Decision::tool_call("p1", "update_plan", serde_json::json!({
+            "items": [
+                { "id": "1", "title": "Change PORT to 8080", "status": "running", "acceptance": "PORT = 8080 in main.py" },
+                { "id": "2", "title": "Verify service", "status": "pending", "acceptance": "verified" }
+            ]
+        })),
+        Decision::final_answer("I finished without making the edit!"),
+        Decision::tool_call("e1", "edit_file", serde_json::json!({
+            "path": "main.py",
+            "target": "PORT = 3000",
+            "replacement": "PORT = 8080"
+        })),
+        Decision::final_answer("PORT successfully updated to 8080 and verified."),
     ];
 
     let mut model = get_model(live, model_override, scripted);

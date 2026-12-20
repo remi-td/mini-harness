@@ -28,14 +28,8 @@ fn test_jsonl_append_and_replay_identity() {
     let mut session = Session::new("replay-test", "Find the api token", 5);
 
     let decisions = vec![
-        Decision::ToolCall {
-            call_id: "c1".to_string(),
-            name: "search_text".to_string(),
-            arguments: serde_json::json!({ "query": "TOKEN" }),
-        },
-        Decision::Final {
-            text: "Found token: ABC-123".to_string(),
-        },
+        Decision::tool_call("c1", "search_text", serde_json::json!({ "query": "TOKEN" })),
+        Decision::final_answer("Found token: ABC-123"),
     ];
     let mut model = FakeModel::from_decisions(decisions);
 
@@ -87,21 +81,9 @@ fn test_budget_exhaustion_on_excessive_failures() {
     session.budget = Budget::with_limits(10, 2);
 
     let decisions = vec![
-        Decision::ToolCall {
-            call_id: "f1".to_string(),
-            name: "bad_tool".to_string(),
-            arguments: serde_json::json!({}),
-        },
-        Decision::ToolCall {
-            call_id: "f2".to_string(),
-            name: "bad_tool".to_string(),
-            arguments: serde_json::json!({}),
-        },
-        Decision::ToolCall {
-            call_id: "f3".to_string(),
-            name: "bad_tool".to_string(),
-            arguments: serde_json::json!({}),
-        },
+        Decision::tool_call("f1", "bad_tool", serde_json::json!({})),
+        Decision::tool_call("f2", "bad_tool", serde_json::json!({})),
+        Decision::tool_call("f3", "bad_tool", serde_json::json!({})),
     ];
     let mut model = FakeModel::from_decisions(decisions);
 
@@ -169,9 +151,7 @@ fn test_interrupted_session_resumption() {
     assert_eq!(resumed_session.turns.len(), 1);
 
     // Provide model with the next decision to finish the task
-    let remaining_decisions = vec![Decision::Final {
-        text: "Task completed after resumption.".to_string(),
-    }];
+    let remaining_decisions = vec![Decision::final_answer("Task completed after resumption.")];
     let mut model = FakeModel::from_decisions(remaining_decisions);
 
     let registry = ToolRegistry::new();

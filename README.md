@@ -18,6 +18,8 @@ The course is structured into four independent but cumulative theory-and-code se
 | **3** | [**State and Context**](sessions/03-state-and-context.md) | How does an agent work beyond short transcripts? | Event-sourcing, JSONL audit logs, deterministic replay, sliding context windows, failure budgets | Append-only store, session replay, resumption after crashes |
 | **4** | [**Long Work and Proof**](sessions/04-long-work-and-proof.md) | How do we ensure work is complete without micromanagement? | External verification gates, typed plan checklists, safe bounded edits, 10-task evaluation benchmark | Evidence-based completion, safe edits, benchmark report, self-invocation |
 
+> 🦀 **New to Rust?** Follow along with the [**Rust Companion Guide**](sessions/rust-companion-guide.md), which introduces the Rust mental model, ownership, enums, traits, lifetimes, and ecosystem tools progressively across each of the 4 sessions.
+
 ---
 
 ## The 7 Core Responsibilities of an Agentic Harness

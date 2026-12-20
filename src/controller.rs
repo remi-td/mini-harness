@@ -26,7 +26,7 @@ use crate::context::{build_context, ContextConfig};
 use crate::model::{Model, ModelError};
 use crate::store::JsonlStore;
 use crate::tools::{Capability, ToolRegistry, ToolSpec};
-use crate::types::{AcceptanceCriteria, Decision, Event, EventKind, RunStatus, Session, Turn};
+use crate::types::{Decision, Event, EventKind, RunStatus, Session, Turn};
 use std::collections::HashSet;
 
 fn now_ms() -> u64 {
@@ -52,6 +52,33 @@ fn record_event(
         let _ = s.append(&event);
     }
     session.events.push(event);
+}
+
+/// Records a model error as both a ToolResult event and a synthetic error turn.
+fn record_error_turn(
+    session: &mut Session,
+    store: &mut Option<&mut JsonlStore>,
+    step: usize,
+    name: &str,
+    observation: String,
+    err_payload: serde_json::Value,
+) {
+    session.budget.record_failure();
+    record_event(
+        session,
+        store,
+        EventKind::ToolResult,
+        serde_json::json!({
+            "call_id": format!("err-{step}"),
+            "observation": &observation,
+            "is_error": true
+        }),
+    );
+    session.turns.push(Turn {
+        step,
+        decision: Decision::tool_call(format!("err-{step}"), name, err_payload),
+        observation: Some(observation),
+    });
 }
 
 /// Unified core control loop driving agent steps across all session tiers.
@@ -134,30 +161,14 @@ where
                         return session.status;
                     }
                     Err(failure_reason) => {
-                        session.budget.record_failure();
                         if verbose {
                             println!("  [Turn {step}] Acceptance check rejected completion: {failure_reason}");
                         }
-                        let obs = format!("Completion rejected: {failure_reason}. Please resolve this before finishing.");
-                        record_event(
-                            session,
-                            &mut store,
-                            EventKind::ToolResult,
-                            serde_json::json!({
-                                "call_id": format!("rej-{step}"),
-                                "observation": &obs,
-                                "is_error": true
-                            }),
+                        record_error_turn(session, &mut store, step,
+                            "completion_rejected",
+                            format!("Completion rejected: {failure_reason}. Please resolve this before finishing."),
+                            serde_json::json!({ "reason": failure_reason }),
                         );
-                        session.turns.push(Turn {
-                            step,
-                            decision: Decision::ToolCall {
-                                call_id: format!("rej-{step}"),
-                                name: "completion_rejected".to_string(),
-                                arguments: serde_json::json!({ "reason": failure_reason }),
-                            },
-                            observation: Some(obs),
-                        });
                     }
                 }
             }
@@ -191,14 +202,9 @@ where
 
                 if verbose {
                     let first_line = observation.lines().next().unwrap_or("");
-                    let preview = if first_line.len() > 80 {
-                        let mut boundary = 80;
-                        while boundary > 0 && !first_line.is_char_boundary(boundary) {
-                            boundary -= 1;
-                        }
-                        format!("{}...", &first_line[..boundary])
-                    } else {
-                        first_line.to_string()
+                    let preview = match first_line.char_indices().nth(80) {
+                        Some((idx, _)) => format!("{}...", &first_line[..idx]),
+                        None => first_line.to_string(),
                     };
                     println!("  [Turn {step}] Tool '{name}' executed in {:.2?} -> {preview}", tool_duration);
                 }
@@ -224,55 +230,23 @@ where
                 if verbose {
                     println!("  [Turn {step}] Model completed in {:.2}s with syntax error", model_duration.as_secs_f64());
                 }
-                session.budget.record_failure();
-                let err_obs = format!("Syntax error: invalid JSON. Detail: {raw}");
-                record_event(
-                    session,
-                    &mut store,
-                    EventKind::ToolResult,
-                    serde_json::json!({
-                        "call_id": format!("err-{step}"),
-                        "observation": &err_obs,
-                        "is_error": true
-                    }),
+                record_error_turn(session, &mut store, step,
+                    "invalid_syntax",
+                    format!("Syntax error: invalid JSON. Detail: {raw}"),
+                    serde_json::json!({ "raw": raw }),
                 );
-                session.turns.push(Turn {
-                    step,
-                    decision: Decision::ToolCall {
-                        call_id: format!("err-{step}"),
-                        name: "invalid_syntax".to_string(),
-                        arguments: serde_json::json!({ "raw": raw }),
-                    },
-                    observation: Some(err_obs),
-                });
             }
             Err(ModelError::Http(msg)) => {
                 if verbose {
                     println!("  [Turn {step}] Model completed in {:.2}s with HTTP error: {msg}", model_duration.as_secs_f64());
                 }
-                session.budget.record_failure();
-                let err_obs = format!("Network/API error: {msg}");
-                record_event(
-                    session,
-                    &mut store,
-                    EventKind::ToolResult,
-                    serde_json::json!({
-                        "call_id": format!("err-{step}"),
-                        "observation": &err_obs,
-                        "is_error": true
-                    }),
+                record_error_turn(session, &mut store, step,
+                    "api_error",
+                    format!("Network/API error: {msg}"),
+                    serde_json::json!({ "error": msg }),
                 );
-                session.turns.push(Turn {
-                    step,
-                    decision: Decision::ToolCall {
-                        call_id: format!("err-{step}"),
-                        name: "api_error".to_string(),
-                        arguments: serde_json::json!({ "error": msg }),
-                    },
-                    observation: Some(err_obs),
-                });
             }
-            Err(ModelError::Configuration(_)) | Err(ModelError::ExhaustedOutputs) => {
+            Err(ModelError::Configuration(_) | ModelError::ExhaustedOutputs) => {
                 session.status = RunStatus::Failed;
                 return session.status;
             }
@@ -352,26 +326,7 @@ where
                 .dispatch_with_plan(name, args, granted_caps, computer, &mut plan)
                 .map_err(|e| e.to_string())
         },
-        |_text| match &criteria {
-            AcceptanceCriteria::None => Ok(()),
-            AcceptanceCriteria::FileContains { path, expected } => {
-                match computer.read_file(path, None, None) {
-                    Ok(c) if c.contains(expected) => Ok(()),
-                    Ok(_) => Err(format!(
-                        "Acceptance criteria failed: file '{path}' does not contain expected substring '{expected}'"
-                    )),
-                    Err(e) => Err(format!("Acceptance criteria failed: {e}")),
-                }
-            }
-            AcceptanceCriteria::TestsMustPass => match computer.run_tests(None) {
-                Ok(out) if out.exit_code == 0 => Ok(()),
-                Ok(out) => Err(format!(
-                    "Acceptance criteria failed: tests exited with code {}. Stderr: {}",
-                    out.exit_code, out.stderr
-                )),
-                Err(e) => Err(format!("Acceptance criteria failed: {e}")),
-            },
-        },
+        |_text| criteria.verify(computer),
         true,
     );
     session.plan = plan;

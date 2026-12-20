@@ -41,21 +41,13 @@ fn test_evidence_based_completion_rejects_unverified_final() {
     // Turn 2: Model applies the requested surgical edit
     // Turn 3: Model claims Final again -> ACCEPTED!
     let decisions = vec![
-        Decision::Final {
-            text: "All done, everything is healthy!".to_string(),
-        },
-        Decision::ToolCall {
-            call_id: "e1".to_string(),
-            name: "edit_file".to_string(),
-            arguments: serde_json::json!({
-                "path": "status.py",
-                "target": "HEALTHY = False",
-                "replacement": "HEALTHY = True"
-            }),
-        },
-        Decision::Final {
-            text: "Fixed and verified.".to_string(),
-        },
+        Decision::final_answer("All done, everything is healthy!"),
+        Decision::tool_call("e1", "edit_file", serde_json::json!({
+            "path": "status.py",
+            "target": "HEALTHY = False",
+            "replacement": "HEALTHY = True"
+        })),
+        Decision::final_answer("Fixed and verified."),
     ];
 
     let mut model = FakeModel::from_decisions(decisions);

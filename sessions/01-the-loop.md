@@ -9,13 +9,14 @@ By the end of this session, you will understand:
 - Why single-turn LLM prompting is fundamentally distinct from an agentic control loop.
 - How the harness—not the model—owns state, drives turns, and terminates execution.
 - How to structure a typed decision protocol separating text answers from machine-executable tool requests.
-- How to test an agent deterministically without incurring API bills or non-deterministic hallucinations using a `FakeModel`.
+
+> 🦀 **Rust Learning Track:** Reading Rust for the first time? See the [Session 1 Rust Companion Guide](rust-companion-guide.md#session-1-companion-the-loop--types-enums--ownership-fundamentals) for an incremental walkthrough of structs, sum-type enums, ownership, Option/Result, and Serde.
 
 ---
 
 ## 2. Why This Matters
 
-Every major coding agent—from Claude Code and OpenAI Codex to SWE-agent and OpenHands—is built on top of a control loop. 
+Every major agent harness, from Claude Code to OpenClaw, is built on top of a control loop. 
 
 When people interact with an AI assistant in a browser chat interface, they see a simple back-and-forth conversation. If the assistant suggests:
 > *"Run `cat config.json` to see your password"*
@@ -28,13 +29,31 @@ An **agent** is formed when software bridges that gap:
 3. The software captures the environment's observation (stdout, stderr, exit code, or return value).
 4. The software feeds the observation back into the model's context for the next turn.
 
-Without an enclosing loop, an LLM has no operational agency. It cannot inspect, verify, retry, or correct its errors. The harness is the engine of agency.
+Without an enclosing loop, an LLM has no operational agency. It cannot inspect, verify, retry, or correct its errors. 
+
+The harness is the engine of agency, and this loop is the backbone of the harness.
 
 ---
 
-## 3. Functional Specification
+## 3. What problems we solve here?
 
-In Session 1, we build the minimal core:
+1. **Control model**:
+   The LLM is not the "driver" that calls software, the harness is. We regard the LLM as a pure function ($f(\text{context}) \to \text{tokens}$) called inside a `while` loop. The harness must maintain total control over execution of actions and loop continuation.
+2. **Separating Conversation from Actions**:
+   If an LLM says *"I have updated the file"*, it may be hallucinating. The harness treats model output as an unverified proposals and tool calls as actions.
+3. **Handling Non-structured Model Output**:
+   Models can output invalid data structures that cannot deterministically mapped to actions (eg. invalid JSON, plain text directions...). The harness parser must cleanly handle malformed responses and provide corrective feedback to the LLM.
+
+---
+
+## 4. The agentic loop: Functional Specification
+
+In this first session, we build the minimal structure supporting the agentic loop: A LLM calls tools until it decides it's done with its task or the budget for the session was exhausted.
+
+### Rules
+1. **The Harness controls the session state, the Model proposes**: The model cannot alter `Session.status` or `Session.budget`. The harness inspects the decision and updates state.
+2. **Deterministic Budgets**: The loop must unconditionally stop if `step >= max_steps`, returning `RunStatus::BudgetExhausted`.
+3. **Resilience to Errors**: If the model emits malformed text or invalid output (JSON), the harness captures the error and feeds it back to the model as an observation, giving it an opportunity to self-correct on the next turn.
 
 ### Data Structures
 - **`Decision`**: A typed enum emitted by the model at each turn.
@@ -49,28 +68,12 @@ In Session 1, we build the minimal core:
 - **`Turn`**: Captures one step in history: step number, model decision, and observation.
 - **`Session`**: Canonical session state holding session ID, the user's task description, status, budget, and trajectory history.
 
-### Invariants & Rules
-1. **The Model Proposes, The Harness Decides**: The model cannot alter `Session.status` or `Session.budget`. The harness inspects the decision and updates state.
-2. **Deterministic Budgets**: The loop must unconditionally stop if `step >= max_steps`, returning `RunStatus::BudgetExhausted`.
-3. **Resilience to Syntax Errors**: If the model emits malformed text or invalid JSON, the harness must **never crash**. Instead, it captures the error and feeds it back as an observation, giving the model an opportunity to self-correct on the next turn.
-
----
-
-## 4. Key Challenges to Solve
-
-1. **Reversing the Inversion of Control**:
-   Novices often think of the LLM as a "driver" that calls software. In reality, the harness is the program, and the LLM is just a pure function ($f(\text{context}) \to \text{tokens}$) called inside a `while` loop. The harness must maintain total control over execution.
-2. **Distinguishing Conversation from Effects**:
-   If an LLM says *"I have updated the file"*, it may be hallucinating. The harness must treat model text as an unverified proposal. Only when a `ToolCall` is executed and returns an `Observation` has any real effect occurred.
-3. **Handling Non-Deterministic Model Output**:
-   Models can output invalid JSON, markdown wrappers (` ```json ... ``` `), or random chatter. The harness parser must cleanly handle malformed responses and provide corrective feedback.
-
 ---
 
 ## 5. Design Choices and Patterns
 
 - **Synchronous, Single-Threaded Control Loop**:
-  We avoid async runtimes (`tokio`) and background message queues in this core lesson. A synchronous loop (`while session.status == Running`) makes causality and step sequencing 100% visible and debuggable.
+  A synchronous loop (`while session.status == Running`) makes causality and step sequencing visible and debuggable.
 - **Typed JSON Serde Tagging**:
   We use `#[serde(tag = "type", rename_all = "snake_case")]` on the `Decision` enum. This maps directly to clean, standard JSON:
   ```json
@@ -80,26 +83,31 @@ In Session 1, we build the minimal core:
   ```json
   {"type": "final", "text": "Password found."}
   ```
+  
+  Why?
+  - **Internal Tagging:** because LLM tool-calling APIs (OpenAI, Anthropic) and standard JSON Schema discriminated unions expect flat objects with an explicit discriminator key (`"type"`). Flat structures also minimize nesting depth, reducing possible schema parsing mistakes from the model.
+  - **`snake_case` over `PascalCase`:** because standard agent and tool-calling interfaces overwhelmingly use lowercase/snake_case for discriminator values (e.g., Anthropic's `"type": "tool_use"`, OpenAI's `"type": "function"`). Aligning with these pretraining priors should reduce token casing errors and syntax hallucination.
+
 - **The Pluggable `Model` Trait: `FakeModel` and `OpenRouterModel`**:
-  An agent harness must not be hardcoded to a single model provider or vendor SDK. We define a clean, single-method trait:
+  An agent harness must abstract the model and allow for multiple provider or vendor SDK. We define a clean, single-method trait:
   ```rust
   pub trait Model {
       fn complete(&mut self, prompt: &str) -> Result<Decision, ModelError>;
   }
   ```
-  We provide two implementations right from Session 1:
-  1. **`FakeModel`**: Uses scripted queues of decisions. This is the bedrock of deterministic unit testing, continuous integration, and reproducible debugging without incurring API costs.
-  2. **`OpenRouterModel`**: Connects via blocking HTTP (`ureq`) to OpenRouter (defaulting to **DeepSeek Flash Latest**, `~deepseek/deepseek-flash-latest`), automatically reading your `OPENROUTER_API_KEY` from `.env` or the environment.
+  We provide two implementations:
+  1. **`FakeModel`**: Uses scripted queues of decisions. This allows deterministic unit testing and reproducible debugging without incurring API costs.
+  2. **`OpenRouterModel`**: Connects via blocking HTTP (`ureq`) to OpenRouter, automatically reading your `OPENROUTER_API_KEY` from `.env` or the environment.
 
-- **Robust Model Parsing & Schema Normalization**:
-  Real-world LLMs rarely emit sterile JSON. They output conversational chatter (*"I will now inspect config.json"*), markdown fences (````json\n{...}\n````), or slight schema variations (e.g. omitting `"type": "tool_call"` or returning OpenAI-style `tool_calls` arrays). Our `parse_decision` function handles this cleanly in three stages:
+- **Model Parsing & Schema Normalization**:
+  Real-world LLMs rarely emit clean JSON. They output conversational chatter (*"I will now inspect config.json"*), markdown fences (````json\n{...}\n````), or slight schema variations (e.g. omitting `"type": "tool_call"` or returning OpenAI-style `tool_calls` arrays). Our `parse_decision` function handles this cleanly in three stages:
   1. Direct parse attempt for clean JSON.
-  2. Outer fence stripping (`rfind("```")`) and brace extraction (`{ ... }`).
+  2. Outer fence stripping (`rfind("```")`) and brace extraction (`{ ... }`): discards conversational enveloppe and markdown code block wrappers if any, so `serde_json` receives only the raw JSON object.
   3. Graceful schema normalization into `Decision::ToolCall` or `Decision::Final`.
-  If all parsing fails, the error is fed back to the model as an observation, giving the agent a turn to correct its syntax without crashing.
+  If parsing fails, the error is fed back to the model as an observation, giving the agent a turn to correct its syntax without aborting.
 
 - **Turn Latency & Observability**:
-  Different models exhibit radically different latencies. Non-reasoning models may respond in 1–2 seconds, while reasoning models (such as `deepseek-flash` generating internal thought tokens) can take 10–20 seconds per turn. We wrap model completions with `std::time::Instant` to log real-time elapsed durations, keeping the operator informed that the agent is actively thinking rather than hanging.
+  We wrap model completions with `std::time::Instant` to log real-time elapsed durations and allow for observability.
 
 ---
 
@@ -107,35 +115,17 @@ In Session 1, we build the minimal core:
 
 ### Flow Diagram
 
-```text
-       ┌────────────────────────┐
-       │     Start Session      │
-       └───────────┬────────────┘
-                   │
-         ┌─────────▼────────┐
-         │ Check Budget?    ├─────────► [Exhausted] ──► Status = BudgetExhausted
-         └─────────┬────────┘
-                   │ OK
-         ┌─────────▼────────┐
-         │  Build Context   │ (Task + Trajectory History)
-         └─────────┬────────┘
-                   │
-         ┌─────────▼────────┐
-         │  Model Complete  │ (f(context) -> Decision) [Time elapsed recorded]
-         └─────────┬────────┘
-                   │
-      ┌────────────┴────────────┐
-      ▼                         ▼
-[Decision::Final]      [Decision::ToolCall]
-      │                         │
-      │                         ▼
-      │                 [Execute Tool]
-      │                         │
-      │                         ▼
-      │                 [Record Observation]
-      │                         │
-      ▼                         │
-Status = Completed              └─────────► Next Turn (Loop)
+```mermaid
+flowchart TD
+    Start(["Start Session"]) --> CheckBudget{"Check Budget?"}
+    CheckBudget -->|"Exhausted"| BudgetExhausted["Status = BudgetExhausted"]
+    CheckBudget -->|"OK"| BuildContext["Build Context (Task + Trajectory History)"]
+    BuildContext --> ModelComplete["Model Complete: f(context) -> Decision (Record Latency)"]
+    ModelComplete --> DecisionBranch{"Decision Type"}
+    DecisionBranch -->|"Decision::Final"| Completed["Status = Completed"]
+    DecisionBranch -->|"Decision::ToolCall"| ExecuteTool["Execute Tool"]
+    ExecuteTool --> RecordObs["Record Observation"]
+    RecordObs -->|"Next Turn (Loop)"| CheckBudget
 ```
 
 ### Pseudo-Code
@@ -174,11 +164,11 @@ fn run(session: &mut Session, model: &mut impl Model, mut execute_tool: impl FnM
 ```
 
 ### Links to the Code
-- Core Data Structures: [`src/types.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/types.rs)
-- Model Trait, Parser & Adapters: [`src/model.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/model.rs)
-- The Control Loop: [`src/controller.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/controller.rs)
-- Runnable Demo: [`src/main.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/main.rs)
-- Replay Tests: [`tests/session1_test.rs`](file:///Users/remi.turpaud/Code/mini-harness/tests/session1_test.rs)
+- Core Data Structures: [`src/types.rs`](../src/types.rs)
+- Model Trait, Parser & Adapters: [`src/model.rs`](../src/model.rs)
+- The Control Loop: [`src/controller.rs`](../src/controller.rs)
+- Runnable Demo: [`src/main.rs`](../src/main.rs)
+- Replay Tests: [`tests/session1_test.rs`](../tests/session1_test.rs)
 
 ---
 

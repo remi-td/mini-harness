@@ -40,7 +40,7 @@
 //!   rather than crashing the harness.
 
 use crate::computer::Computer;
-use crate::plan::{ItemStatus, Plan, PlanItem};
+use crate::plan::{Plan, PlanItem};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -260,7 +260,7 @@ impl ToolRegistry {
     /// Checks:
     /// 1. Arguments payload is a JSON object.
     /// 2. All mandatory fields declared in `"required"` exist.
-    /// 3. Types for critical keys (strings, numbers, arrays) match expected schemas.
+    /// 3. Types for present fields match their declared schema types.
     pub fn validate_args(
         &self,
         spec: &ToolSpec,
@@ -283,37 +283,27 @@ impl ToolRegistry {
             }
         }
 
-        // Semantic type validation per tool specification
-        let check_str = |key: &str| -> Result<(), ToolError> {
-            if let Some(v) = obj.get(key) {
-                if !v.is_string() {
-                    return Err(ToolError::InvalidArguments(format!("'{key}' must be a string")));
+        // Schema-driven type validation: check each present field against its declared type
+        if let Some(props) = spec.input_schema.get("properties").and_then(|p| p.as_object()) {
+            for (key, val) in obj {
+                if let Some(prop_schema) = props.get(key.as_str()) {
+                    let expected_type = prop_schema.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    let type_ok = match expected_type {
+                        "string" => val.is_string(),
+                        "integer" => val.is_i64() || val.is_u64(),
+                        "number" => val.is_number(),
+                        "boolean" => val.is_boolean(),
+                        "array" => val.is_array(),
+                        "object" => val.is_object(),
+                        _ => true,
+                    };
+                    if !type_ok {
+                        return Err(ToolError::InvalidArguments(format!(
+                            "'{key}' must be of type '{expected_type}'"
+                        )));
+                    }
                 }
             }
-            Ok(())
-        };
-
-        match spec.name.as_str() {
-            "read_file" => check_str("path")?,
-            "write_file" => {
-                check_str("path")?;
-                check_str("content")?;
-            }
-            "search_text" => check_str("query")?,
-            "edit_file" => {
-                check_str("path")?;
-                check_str("target")?;
-                check_str("replacement")?;
-            }
-            "update_plan" => {
-                if !args["items"].is_array() {
-                    return Err(ToolError::InvalidArguments(
-                        "'items' must be a JSON array".to_string(),
-                    ));
-                }
-            }
-            "launch_harness" => check_str("subtask")?,
-            _ => {}
         }
 
         Ok(())
@@ -424,27 +414,8 @@ impl ToolRegistry {
                     .map_err(|e| ToolError::ExecutionFailed(e.to_string()))
             }
             "update_plan" => {
-                let items_arr = args["items"].as_array().ok_or_else(|| {
-                    ToolError::InvalidArguments("'items' must be a JSON array".to_string())
-                })?;
-                let items = items_arr
-                    .iter()
-                    .map(|it| {
-                        let status = match it.get("status").and_then(|v| v.as_str()).unwrap_or("pending") {
-                            "running" => ItemStatus::Running,
-                            "verified" => ItemStatus::Verified,
-                            "blocked" => ItemStatus::Blocked,
-                            "failed" => ItemStatus::Failed,
-                            _ => ItemStatus::Pending,
-                        };
-                        PlanItem {
-                            id: it.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            title: it.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            status,
-                            acceptance: it.get("acceptance").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                        }
-                    })
-                    .collect();
+                let items: Vec<PlanItem> = serde_json::from_value(args["items"].clone())
+                    .map_err(|e| ToolError::InvalidArguments(format!("Invalid plan items: {e}")))?;
 
                 let mut current_plan = plan.take().unwrap_or_default();
                 current_plan.update(items);

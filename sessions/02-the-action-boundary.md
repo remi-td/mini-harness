@@ -12,6 +12,8 @@ By the end of this session, you will understand:
 - Why arbitrary shell execution (`bash -c`) is an antipattern for autonomous agents, and how allowlisted commands enforce safety.
 - How output bounding protects context windows from denial-of-service blowups.
 
+> 🦀 **Rust Learning Track:** Following the Rust track? See the [Session 2 Rust Companion Guide](rust-companion-guide.md#session-2-companion-the-action-boundary--traits-dynamic-dispatch--safe-systems) for traits, dynamic dispatch (`Box<dyn Tool>`), the `?` error operator, `HashSet`, and path safety (`Path` vs `PathBuf`).
+
 ---
 
 ## 2. Why This Matters
@@ -98,45 +100,24 @@ The computer is the physical execution boundary. For our local harness:
 
 ### Flow Diagram
 
-```text
-               ┌───────────────────────┐
-               │ Model Proposes Action │
-               └──────────┬────────────┘
-                          │ ToolCall { name, arguments }
-                          ▼
-               ┌───────────────────────┐
-               │ Check Tool Registry   ├─────────► [Not Found] ────────┐
-               └──────────┬────────────┘                               │
-                          │ Found                                      │
-                          ▼                                            │
-               ┌───────────────────────┐                               │
-               │ Capability Check      ├─────────► [Denied] ───────────┤
-               └──────────┬────────────┘                               │
-                          │ Permitted                                  │
-                          ▼                                            │
-               ┌───────────────────────┐                               │
-               │ Argument Validation   ├─────────► [Invalid Args] ─────┤
-               └──────────┬────────────┘                               │
-                          │ Valid                                      │
-                          ▼                                            │
-               ┌───────────────────────┐                               │
-               │ Safe Path Resolution  ├─────────► [Path Escape] ──────┤
-               └──────────┬────────────┘                               │
-                          │ Safe                                       │
-                          ▼                                            │
-               ┌───────────────────────┐                               │
-               │ Execute in Sandbox    │ (Microsecond latency)         │
-               └──────────┬────────────┘                               │
-                          │                                            │
-                          ▼                                            │
-               ┌───────────────────────┐                               │
-               │ Truncate / Cap Output │                               │
-               └──────────┬────────────┘                               │
-                          │                                            │
-                          ▼                                            ▼
-               ┌────────────────────────────────────────────────────────┐
-               │        Normalized Observation Fed Back to Model        │
-               └────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    ProposeAction["Model Proposes Action: ToolCall { name, arguments }"] --> CheckRegistry{"Check Tool Registry"}
+    
+    CheckRegistry -->|"Found"| CheckCap{"Capability Check"}
+    CheckRegistry -->|"Not Found"| NormalizedObs["Normalized Observation Fed Back to Model"]
+    
+    CheckCap -->|"Permitted"| ValidateArgs{"Argument Validation"}
+    CheckCap -->|"Denied"| NormalizedObs
+    
+    ValidateArgs -->|"Valid"| ResolvePath{"Safe Path Resolution"}
+    ValidateArgs -->|"Invalid Args"| NormalizedObs
+    
+    ResolvePath -->|"Safe"| ExecSandbox["Execute in Sandbox (Microsecond latency)"]
+    ResolvePath -->|"Path Escape"| NormalizedObs
+    
+    ExecSandbox --> TruncateOutput["Truncate / Cap Output"]
+    TruncateOutput -->|"Success"| NormalizedObs
 ```
 
 ### Pseudo-Code
@@ -165,10 +146,10 @@ fn dispatch_tool(registry: &ToolRegistry, session: &Session, computer: &LocalCom
 ```
 
 ### Links to the Code
-- Computer & Sandbox: [`src/computer.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/computer.rs)
-- Tool Contracts & Registry: [`src/tools.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/tools.rs)
-- Session 2 Demo: [`src/main.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/main.rs)
-- Security & Boundary Tests: [`tests/session2_test.rs`](file:///Users/remi.turpaud/Code/mini-harness/tests/session2_test.rs)
+- Computer & Sandbox: [`src/computer.rs`](../src/computer.rs)
+- Tool Contracts & Registry: [`src/tools.rs`](../src/tools.rs)
+- Session 2 Demo: [`src/main.rs`](../src/main.rs)
+- Security & Boundary Tests: [`tests/session2_test.rs`](../tests/session2_test.rs)
 
 ---
 

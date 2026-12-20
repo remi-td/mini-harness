@@ -12,6 +12,8 @@ By the end of this session, you will understand:
 - How to construct bounded context windows using trust ordering and sliding-window compaction rather than blindly appending unbounded history.
 - How deterministic stopping rules enforce budgets on step counts, execution deadlines, and tool error rates.
 
+> 🦀 **Rust Learning Track:** Following the Rust track? See the [Session 3 Rust Companion Guide](rust-companion-guide.md#session-3-companion-state-and-context--io-event-sourcing-lifetimes--combinators) for buffered I/O, `serde_json::Value`, zero-cost iterator combinators, and an intuitive explanation of lifetimes.
+
 ---
 
 ## 2. Why This Matters
@@ -32,7 +34,7 @@ Modern agents—including OpenAI’s agent architecture, SWE-agent, Pi, and Open
 In Session 3, we implement:
 
 ### 1. Append-Only JSONL Event Store (`JsonlStore`)
-Every externally meaningful occurrence is recorded as an immutable [`Event`](file:///Users/remi.turpaud/Code/mini-harness/src/types.rs):
+Every externally meaningful occurrence is recorded as an immutable [`Event`](../src/types.rs):
 - `id`: Monotonically increasing sequence number.
 - `timestamp_ms`: Wall-clock UNIX timestamp in milliseconds (derived from `std::time::SystemTime`), enabling granular post-mortem latency and timing analysis.
 - `kind`: `Task`, `ModelDecision`, `ToolCall`, `ToolResult`, `Status`, `Final`.
@@ -53,7 +55,7 @@ Context is rendered following strict **Trust Ordering**:
 4. **Recent Observations Window** (Sliding window of the last $N$ turns, each with capped output).
 
 ### 5. Multi-Faceted Stopping Rules
-Budgets are tracked in [`Budget`](file:///Users/remi.turpaud/Code/mini-harness/src/types.rs):
+Budgets are tracked in [`Budget`](../src/types.rs):
 - `max_steps`: Total turns allowed before stopping with `RunStatus::BudgetExhausted`.
 - `max_tool_failures`: Consecutive or total tool failures allowed (e.g. 3) to prevent an agent from burning money in infinite error loops.
 
@@ -85,41 +87,27 @@ Budgets are tracked in [`Budget`](file:///Users/remi.turpaud/Code/mini-harness/s
 
 ### Flow Diagram
 
-```text
-               ┌───────────────────────┐
-               │     Start / Resume    │
-               └──────────┬────────────┘
-                          │
-                          ▼
-            [Read Existing JSONL Events?]
-                   │                 │
-            Yes    ▼                 ▼ No
-         [Replay Events]       [Initialize Task]
-                   │                 │
-                   └────────┬────────┘
-                            │
-              ┌─────────────▼─────────────┐
-        ┌────►│  Check Budgets & Errors   ├────► [Exceeded] ──► Status = BudgetExhausted
-        │     └─────────────┬─────────────┘
-        │                   │ Within Budget
-        │     ┌─────────────▼─────────────┐
-        │     │  Build Compacted Context  │ (System + Tools + Task + Last 3 Turns)
-        │     └─────────────┬─────────────┘
-        │                   │
-        │     ┌─────────────▼─────────────┐
-        │     │     Model Proposes        │
-        │     └─────────────┬─────────────┘
-        │                   │
-        │                   ▼
-        │        [Append ModelDecision] ──► Write to JSONL
-        │                   │
-        │                   ▼
-        │             [Execute Tool]
-        │                   │
-        │                   ▼
-        │         [Append ToolResult]   ──► Write to JSONL
-        │                   │
-        └───────────────────┘
+```mermaid
+flowchart TD
+    Start(["Start / Resume"]) --> ReadEvents{"Read Existing JSONL Events?"}
+    ReadEvents -->|"Yes"| ReplayEvents["Replay Events"]
+    ReadEvents -->|"No"| InitTask["Initialize Task"]
+    
+    ReplayEvents --> CheckBudget{"Check Budgets & Errors"}
+    InitTask --> CheckBudget
+    
+    CheckBudget -->|"Exceeded"| BudgetExhausted["Status = BudgetExhausted"]
+    CheckBudget -->|"Within Budget"| BuildContext["Build Compacted Context (System + Tools + Task + Last 3 Turns)"]
+    
+    BuildContext --> ModelProposes["Model Proposes Decision"]
+    ModelProposes --> AppendDecision["Append ModelDecision -> Write to JSONL"]
+    
+    AppendDecision --> DecisionBranch{"Decision Type"}
+    DecisionBranch -->|"Decision::Final"| Completed["Status = Completed"]
+    DecisionBranch -->|"Decision::ToolCall"| ExecuteTool["Execute Tool"]
+    
+    ExecuteTool --> AppendResult["Append ToolResult -> Write to JSONL"]
+    AppendResult -->|"Next Turn (Loop)"| CheckBudget
 ```
 
 ### Pseudo-Code
@@ -154,12 +142,12 @@ fn run_with_store(session: &mut Session, store: &mut JsonlStore) -> RunStatus {
 ```
 
 ### Links to the Code
-- Durable Event Types: [`src/types.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/types.rs)
-- JSONL Store & Replay: [`src/store.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/store.rs)
-- Context Construction: [`src/context.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/context.rs)
-- Controller Loop with Logging: [`src/controller.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/controller.rs)
-- Session 3 Demo: [`src/main.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/main.rs)
-- Replay & Resumption Tests: [`tests/session3_test.rs`](file:///Users/remi.turpaud/Code/mini-harness/tests/session3_test.rs)
+- Durable Event Types: [`src/types.rs`](../src/types.rs)
+- JSONL Store & Replay: [`src/store.rs`](../src/store.rs)
+- Context Construction: [`src/context.rs`](../src/context.rs)
+- Controller Loop with Logging: [`src/controller.rs`](../src/controller.rs)
+- Session 3 Demo: [`src/main.rs`](../src/main.rs)
+- Replay & Resumption Tests: [`tests/session3_test.rs`](../tests/session3_test.rs)
 
 ---
 

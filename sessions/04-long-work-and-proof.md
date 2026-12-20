@@ -12,6 +12,8 @@ By the end of this session, you will understand:
 - How to build a 10-task local benchmark evaluation suite to continuously grade harness capabilities, error rates, and security boundaries.
 - How sub-agent delegation can be expressed simply through self-invocation (`launch_harness`).
 
+> 🦀 **Rust Learning Track:** Following the Rust track? See the [Session 4 Rust Companion Guide](rust-companion-guide.md#session-4-companion-long-work-and-proof--closures-raii-memory--mastery) for closures (`Fn`, `FnMut`, `FnOnce`), RAII automatic cleanup (`Drop`), memory allocation optimization (`write!` vs `format!`), and the language translation matrix.
+
 ---
 
 ## 2. Why This Matters
@@ -65,7 +67,7 @@ Instead of whole-file rewriting, `edit_file` takes:
 - The file is mutated in place and returns a clean diff observation.
 
 ### 3. Evidence-Based Acceptance Verification
-A task can specify an [`AcceptanceCriteria`](file:///Users/remi.turpaud/Code/mini-harness/src/types.rs):
+A task can specify an [`AcceptanceCriteria`](../src/types.rs):
 - `AcceptanceCriteria::FileContains { path, expected }`: Verifies specific content exists.
 - `AcceptanceCriteria::TestsMustPass`: Executes `cargo test` and checks `exit_code == 0`.
 
@@ -117,33 +119,15 @@ Delegation is modeled as self-invocation: the harness exposes a `launch_harness`
 
 ### Flow Diagram
 
-```text
-               ┌───────────────────────┐
-               │  Model Proposes Final │
-               └──────────┬────────────┘
-                          │
-                          ▼
-            ┌────────────────────────────┐
-            │ Evaluate Acceptance Checks │
-            │ (Run Tests / Check Files)  │
-            └─────────────┬──────────────┘
-                          │
-             ┌────────────┴────────────┐
-             │                         │
-             ▼ Passed                  ▼ Failed
-    ┌──────────────────┐      ┌──────────────────────────────┐
-    │ Accept Decision  │      │ Reject Completion Proposal   │
-    │ Status=Completed │      │ Record Failure in Budget     │
-    └──────────────────┘      └──────────────┬───────────────┘
-                                             │
-                                             ▼
-                              ┌──────────────────────────────┐
-                              │ Return Test Stderr Feedback  │
-                              │ As Correction Observation    │
-                              └──────────────┬───────────────┘
-                                             │
-                                             ▼
-                                      Continue Loop (Fix)
+```mermaid
+flowchart TD
+    ModelProposes["Model Proposes Decision::Final"] --> EvalChecks{"Evaluate Acceptance Checks (Run Tests / Check Files)"}
+    
+    EvalChecks -->|"Passed"| Accept["Accept Decision: Status = Completed"]
+    
+    EvalChecks -->|"Failed"| Reject["Reject Completion Proposal (Record Failure in Budget)"]
+    Reject --> ReturnFeedback["Return Test Stderr Feedback as Correction Observation"]
+    ReturnFeedback --> ContinueLoop["Continue Loop (Fix)"]
 ```
 
 ### Pseudo-Code
@@ -174,12 +158,12 @@ match decision {
 ```
 
 ### Links to the Code
-- Plan Checklist Engine: [`src/plan.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/plan.rs)
-- Safe File Editing: [`src/computer.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/computer.rs)
-- Verification Controller: [`src/controller.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/controller.rs)
-- 10-Task Evaluation Suite: [`src/eval.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/eval.rs)
-- CLI Runner: [`src/main.rs`](file:///Users/remi.turpaud/Code/mini-harness/src/main.rs)
-- Proof & Eval Tests: [`tests/session4_test.rs`](file:///Users/remi.turpaud/Code/mini-harness/tests/session4_test.rs)
+- Plan Checklist Engine: [`src/plan.rs`](../src/plan.rs)
+- Safe File Editing: [`src/computer.rs`](../src/computer.rs)
+- Verification Controller: [`src/controller.rs`](../src/controller.rs)
+- 10-Task Evaluation Suite: [`src/eval.rs`](../src/eval.rs)
+- CLI Runner: [`src/main.rs`](../src/main.rs)
+- Proof & Eval Tests: [`tests/session4_test.rs`](../tests/session4_test.rs)
 
 ---
 

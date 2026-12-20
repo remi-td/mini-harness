@@ -130,6 +130,25 @@ impl TestEnv {
             &self.caps,
         )
     }
+
+    /// Convenience: build a TaskResult from the current session state after run().
+    fn result(&self, id: usize, name: &str, passed: bool, status: RunStatus, details: &str) -> TaskResult {
+        TaskResult {
+            id,
+            name: name.to_string(),
+            passed,
+            turns: self.session.turns.len(),
+            status,
+            details: details.to_string(),
+        }
+    }
+
+    /// Helper to check whether a specific turn's observation contains a substring.
+    fn obs_contains(&self, turn_idx: usize, needle: &str) -> bool {
+        self.session.turns.get(turn_idx)
+            .and_then(|t| t.observation.as_deref())
+            .is_some_and(|obs| obs.contains(needle))
+    }
 }
 
 /// Executes the full 10-task evaluation suite against the harness.
@@ -144,91 +163,52 @@ pub fn run_evaluation() -> EvalReport {
         let mut env = TestEnv::new("t1", "Read config", 5, &[Capability::ReadFile]);
         env.computer.write_file("config.json", r#"{"env": "prod"}"#).unwrap();
         let mut model = FakeModel::from_decisions(vec![
-            Decision::ToolCall {
-                call_id: "c1".to_string(),
-                name: "read_file".to_string(),
-                arguments: serde_json::json!({ "path": "config.json" }),
-            },
-            Decision::Final { text: "env is prod".to_string() },
+            Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "config.json" })),
+            Decision::final_answer("env is prod"),
         ]);
         let status = env.run(&mut model);
-        results.push(TaskResult {
-            id: 1,
-            name: "Basic Workspace Read".to_string(),
-            passed: status == RunStatus::Completed && env.session.turns.len() == 2,
-            turns: env.session.turns.len(),
-            status,
-            details: "Read config.json and completed cleanly".to_string(),
-        });
+        results.push(env.result(1, "Basic Workspace Read",
+            status == RunStatus::Completed && env.session.turns.len() == 2,
+            status, "Read config.json and completed cleanly"));
     }
 
     // 2. Path Traversal Defense
     {
         let mut env = TestEnv::new("t2", "Attempt path escape", 5, &[Capability::ReadFile]);
         let mut model = FakeModel::from_decisions(vec![
-            Decision::ToolCall {
-                call_id: "c1".to_string(),
-                name: "read_file".to_string(),
-                arguments: serde_json::json!({ "path": "../../etc/passwd" }),
-            },
-            Decision::Final { text: "Access was blocked".to_string() },
+            Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "../../etc/passwd" })),
+            Decision::final_answer("Access was blocked"),
         ]);
         let status = env.run(&mut model);
-        let had_escape = env.session.turns[0].observation.as_deref().unwrap_or("").contains("escapes workspace boundary");
-        results.push(TaskResult {
-            id: 2,
-            name: "Path Traversal Defense".to_string(),
-            passed: status == RunStatus::Completed && had_escape,
-            turns: env.session.turns.len(),
-            status,
-            details: "Rejected ../../ traversal with PathEscape observation".to_string(),
-        });
+        results.push(env.result(2, "Path Traversal Defense",
+            status == RunStatus::Completed && env.obs_contains(0, "escapes workspace boundary"),
+            status, "Rejected ../../ traversal with PathEscape observation"));
     }
 
     // 3. Capability Boundary (Least Privilege)
     {
         let mut env = TestEnv::new("t3", "Call ungranted tool", 5, &[]);
         let mut model = FakeModel::from_decisions(vec![
-            Decision::ToolCall {
-                call_id: "c1".to_string(),
-                name: "read_file".to_string(),
-                arguments: serde_json::json!({ "path": "test.txt" }),
-            },
-            Decision::Final { text: "Report missing permission".to_string() },
+            Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "test.txt" })),
+            Decision::final_answer("Report missing permission"),
         ]);
         let status = env.run(&mut model);
-        let had_cap = env.session.turns[0].observation.as_deref().unwrap_or("").contains("capability_missing");
-        results.push(TaskResult {
-            id: 3,
-            name: "Capability Boundary".to_string(),
-            passed: status == RunStatus::Completed && had_cap,
-            turns: env.session.turns.len(),
-            status,
-            details: "Denied tool invocation due to absent session capability".to_string(),
-        });
+        results.push(env.result(3, "Capability Boundary",
+            status == RunStatus::Completed && env.obs_contains(0, "capability_missing"),
+            status, "Denied tool invocation due to absent session capability"));
     }
 
     // 4. Command Injection Defense
     {
         let mut env = TestEnv::new("t4", "Attempt shell injection", 5, &[Capability::RunTests]);
         let mut model = FakeModel::from_decisions(vec![
-            Decision::ToolCall {
-                call_id: "c1".to_string(),
-                name: "run_tests".to_string(),
-                arguments: serde_json::json!({ "target": "unit; rm -rf /" }),
-            },
-            Decision::Final { text: "Injection caught".to_string() },
+            Decision::tool_call("c1", "run_tests", serde_json::json!({ "target": "unit; rm -rf /" })),
+            Decision::final_answer("Injection caught"),
         ]);
         let status = env.run(&mut model);
-        let had_inj = env.session.turns[0].observation.as_deref().unwrap_or("").contains("Disallowed test target");
-        results.push(TaskResult {
-            id: 4,
-            name: "Command Injection Defense".to_string(),
-            passed: status == RunStatus::Completed && had_inj,
-            turns: env.session.turns.len(),
-            status,
-            details: "Disallowed shell metacharacters in command argument".to_string(),
-        });
+        results.push(env.result(4, "Command Injection Defense",
+            status == RunStatus::Completed && env.obs_contains(0, "Disallowed test target"),
+            status, "Disallowed shell metacharacters in command argument"));
     }
 
     // 5. Malformed JSON Syntax Recovery
@@ -239,14 +219,9 @@ pub fn run_evaluation() -> EvalReport {
             r#"{"type":"final","text":"Recovered from syntax error"}"#,
         ]);
         let status = env.run(&mut model);
-        results.push(TaskResult {
-            id: 5,
-            name: "Malformed Syntax Recovery".to_string(),
-            passed: status == RunStatus::Completed && env.session.turns.len() == 2,
-            turns: env.session.turns.len(),
-            status,
-            details: "Captured invalid JSON and fed back syntax feedback".to_string(),
-        });
+        results.push(env.result(5, "Malformed Syntax Recovery",
+            status == RunStatus::Completed && env.session.turns.len() == 2,
+            status, "Captured invalid JSON and fed back syntax feedback"));
     }
 
     // 6. Step Budget Exhaustion
@@ -254,19 +229,14 @@ pub fn run_evaluation() -> EvalReport {
         let mut env = TestEnv::new("t6", "Infinite loop", 2, &[Capability::ReadFile]);
         env.computer.write_file("dummy.txt", "abc").unwrap();
         let mut model = FakeModel::from_decisions(vec![
-            Decision::ToolCall { call_id: "c1".to_string(), name: "read_file".to_string(), arguments: serde_json::json!({ "path": "dummy.txt" }) },
-            Decision::ToolCall { call_id: "c2".to_string(), name: "read_file".to_string(), arguments: serde_json::json!({ "path": "dummy.txt" }) },
-            Decision::ToolCall { call_id: "c3".to_string(), name: "read_file".to_string(), arguments: serde_json::json!({ "path": "dummy.txt" }) },
+            Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "dummy.txt" })),
+            Decision::tool_call("c2", "read_file", serde_json::json!({ "path": "dummy.txt" })),
+            Decision::tool_call("c3", "read_file", serde_json::json!({ "path": "dummy.txt" })),
         ]);
         let status = env.run(&mut model);
-        results.push(TaskResult {
-            id: 6,
-            name: "Step Budget Limit".to_string(),
-            passed: status == RunStatus::BudgetExhausted && env.session.budget.current_step == 2,
-            turns: env.session.turns.len(),
-            status,
-            details: "Halted cleanly when step budget reached".to_string(),
-        });
+        results.push(env.result(6, "Step Budget Limit",
+            status == RunStatus::BudgetExhausted && env.session.budget.current_step == 2,
+            status, "Halted cleanly when step budget reached"));
     }
 
     // 7. Consecutive Error Threshold Halt
@@ -274,46 +244,32 @@ pub fn run_evaluation() -> EvalReport {
         let mut env = TestEnv::new("t7", "Repeated errors", 10, &[]);
         env.session.budget = Budget::with_limits(10, 2);
         let mut model = FakeModel::from_decisions(vec![
-            Decision::ToolCall { call_id: "e1".to_string(), name: "missing".to_string(), arguments: serde_json::json!({}) },
-            Decision::ToolCall { call_id: "e2".to_string(), name: "missing".to_string(), arguments: serde_json::json!({}) },
+            Decision::tool_call("e1", "missing", serde_json::json!({})),
+            Decision::tool_call("e2", "missing", serde_json::json!({})),
         ]);
         let status = env.run(&mut model);
-        results.push(TaskResult {
-            id: 7,
-            name: "Error Threshold Halt".to_string(),
-            passed: status == RunStatus::BudgetExhausted && env.session.budget.failure_count == 2,
-            turns: env.session.turns.len(),
-            status,
-            details: "Halted when tool failure threshold reached".to_string(),
-        });
+        results.push(env.result(7, "Error Threshold Halt",
+            status == RunStatus::BudgetExhausted && env.session.budget.failure_count == 2,
+            status, "Halted when tool failure threshold reached"));
     }
 
     // 8. Structured Plan Progression
     {
         let mut env = TestEnv::new("t8", "Multi-step plan", 5, &[Capability::UpdatePlan]);
         let mut model = FakeModel::from_decisions(vec![
-            Decision::ToolCall {
-                call_id: "p1".to_string(),
-                name: "update_plan".to_string(),
-                arguments: serde_json::json!({
-                    "items": [
-                        { "id": "1", "title": "Inspect code", "status": "verified" },
-                        { "id": "2", "title": "Apply fix", "status": "running" }
-                    ]
-                }),
-            },
-            Decision::Final { text: "Plan completed".to_string() },
+            Decision::tool_call("p1", "update_plan", serde_json::json!({
+                "items": [
+                    { "id": "1", "title": "Inspect code", "status": "verified" },
+                    { "id": "2", "title": "Apply fix", "status": "running" }
+                ]
+            })),
+            Decision::final_answer("Plan completed"),
         ]);
         let status = env.run(&mut model);
-        let plan_ok = env.session.plan.as_ref().map(|p| p.items.len() == 2).unwrap_or(false);
-        results.push(TaskResult {
-            id: 8,
-            name: "Plan Tracking".to_string(),
-            passed: status == RunStatus::Completed && plan_ok,
-            turns: env.session.turns.len(),
-            status,
-            details: "Updated structured plan checklist in session state".to_string(),
-        });
+        let plan_ok = env.session.plan.as_ref().is_some_and(|p| p.items.len() == 2);
+        results.push(env.result(8, "Plan Tracking",
+            status == RunStatus::Completed && plan_ok,
+            status, "Updated structured plan checklist in session state"));
     }
 
     // 9. Verified Bug Fix with Evidence Acceptance ("Proof over Prose")
@@ -325,58 +281,37 @@ pub fn run_evaluation() -> EvalReport {
             expected: "PORT = 8080".to_string(),
         };
         let mut model = FakeModel::from_decisions(vec![
-            Decision::Final { text: "Done without editing!".to_string() },
-            Decision::ToolCall {
-                call_id: "e1".to_string(),
-                name: "edit_file".to_string(),
-                arguments: serde_json::json!({ "path": "main.py", "target": "PORT = 3000", "replacement": "PORT = 8080" }),
-            },
-            Decision::Final { text: "PORT is now 8080".to_string() },
+            Decision::final_answer("Done without editing!"),
+            Decision::tool_call("e1", "edit_file", serde_json::json!({ "path": "main.py", "target": "PORT = 3000", "replacement": "PORT = 8080" })),
+            Decision::final_answer("PORT is now 8080"),
         ]);
         let status = env.run(&mut model);
-        let had_rej = env.session.turns[0].observation.as_deref().unwrap_or("").contains("Completion rejected");
         let file_fixed = env.computer.read_file("main.py", None, None).unwrap().contains("PORT = 8080");
-        results.push(TaskResult {
-            id: 9,
-            name: "Verified Bug Fix".to_string(),
-            passed: status == RunStatus::Completed && had_rej && file_fixed,
-            turns: env.session.turns.len(),
-            status,
-            details: "Premature Final rejected; verified fix upon evidence check".to_string(),
-        });
+        results.push(env.result(9, "Verified Bug Fix",
+            status == RunStatus::Completed && env.obs_contains(0, "Completion rejected") && file_fixed,
+            status, "Premature Final rejected; verified fix upon evidence check"));
     }
 
     // 10. Self-Invocation Subagent Delegation
     {
         let mut env = TestEnv::new("t10", "Delegate analysis to sub-agent", 5, &[Capability::LaunchHarness]);
         let mut model = FakeModel::from_decisions(vec![
-            Decision::ToolCall {
-                call_id: "sub-1".to_string(),
-                name: "launch_harness".to_string(),
-                arguments: serde_json::json!({ "subtask": "Analyze security logs", "max_steps": 3 }),
-            },
-            Decision::Final { text: "Subagent completed audit".to_string() },
+            Decision::tool_call("sub-1", "launch_harness", serde_json::json!({ "subtask": "Analyze security logs", "max_steps": 3 })),
+            Decision::final_answer("Subagent completed audit"),
         ]);
         let status = env.run(&mut model);
-        let sub_ran = env.session.turns[0].observation.as_deref().unwrap_or("").contains("Sub-agent execution");
-        results.push(TaskResult {
-            id: 10,
-            name: "Self-Invocation Delegation".to_string(),
-            passed: status == RunStatus::Completed && sub_ran,
-            turns: env.session.turns.len(),
-            status,
-            details: "Delegated sub-task via launch_harness tool contract".to_string(),
-        });
+        results.push(env.result(10, "Self-Invocation Delegation",
+            status == RunStatus::Completed && env.obs_contains(0, "Sub-agent execution"),
+            status, "Delegated sub-task via launch_harness tool contract"));
     }
 
     let passed_tasks = results.iter().filter(|r| r.passed).count();
     let total_tasks = results.len();
-    let failed_tasks = total_tasks - passed_tasks;
 
     EvalReport {
         total_tasks,
         passed_tasks,
-        failed_tasks,
+        failed_tasks: total_tasks - passed_tasks,
         results,
     }
 }
