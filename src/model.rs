@@ -154,17 +154,24 @@ pub fn parse_decision(raw: &str) -> Result<Decision, ModelError> {
     // Stage 3: Parse as generic JSON Value and normalize common LLM schema variations
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
         // OpenAI-style tool_calls: [{"function": {"name": "...", "arguments": "{...}"}}]
-        if let Some(tool_call) = val.get("tool_calls").and_then(|t| t.as_array()).and_then(|a| a.first()) {
-            let call_id = tool_call.get("id").and_then(|v| v.as_str()).unwrap_or("c1");
-            let fn_obj = tool_call.get("function").unwrap_or(tool_call);
-            if let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) {
-                let args = match fn_obj.get("arguments") {
-                    Some(serde_json::Value::String(s)) => serde_json::from_str(s).map_err(|e| ModelError::MalformedOutput(format!("Invalid native arguments: {e}")))?,
-                    Some(v @ serde_json::Value::Object(_)) => v.clone(),
-                    _ => serde_json::json!({}),
-                };
-                return Ok(Decision::tool_call(call_id, name, args));
+        if let Some(calls) = val.get("tool_calls") {
+            let calls = calls.as_array().filter(|calls| calls.len() == 1)
+                .ok_or_else(|| ModelError::MalformedOutput("Expected exactly one native tool call".into()))?;
+            let call = &calls[0];
+            let call_id = call["id"].as_str().filter(|id|!id.is_empty())
+                .ok_or_else(|| ModelError::MalformedOutput("Native call is missing an ID".into()))?;
+            let function = call.get("function").unwrap_or(call);
+            let name = function["name"].as_str().filter(|name|!name.is_empty())
+                .ok_or_else(|| ModelError::MalformedOutput("Native call is missing a name".into()))?;
+            let arguments = match &function["arguments"] {
+                serde_json::Value::String(raw) => serde_json::from_str(raw)
+                    .map_err(|e| ModelError::MalformedOutput(format!("Invalid native arguments: {e}")))?,
+                value => value.clone(),
+            };
+            if !arguments.is_object() {
+                return Err(ModelError::MalformedOutput("Native arguments must be an object".into()));
             }
+            return Ok(Decision::tool_call(call_id,name,arguments));
         }
 
         // Implicit tool_call omitting "type": "tool_call"

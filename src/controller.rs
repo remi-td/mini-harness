@@ -29,6 +29,34 @@ use crate::tools::{Capability, ToolRegistry, ToolSpec};
 use crate::types::{Decision, Event, EventKind, RunStatus, Session, Turn};
 use std::collections::HashSet;
 
+/// A shared cap on simultaneous inference calls in a session tree.
+#[derive(Clone, Default)]
+pub(crate) struct ModelSlots(std::sync::Arc<std::sync::Mutex<usize>>);
+
+struct ModelSlot(ModelSlots);
+
+impl Drop for ModelSlot {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.0.lock() { *active -= 1; }
+    }
+}
+
+impl ModelSlots {
+    fn acquire(&self, cancellation: &std::sync::atomic::AtomicBool, deadline: Option<u64>) -> Option<ModelSlot> {
+        loop {
+            if cancellation.load(std::sync::atomic::Ordering::Relaxed) || deadline.is_some_and(|d|now_ms() >= d) { return None; }
+            {
+                let mut active = self.0.lock().ok()?;
+                if *active < 4 {
+                    *active += 1;
+                    return Some(ModelSlot(self.clone()));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -96,6 +124,7 @@ fn run_loop<M, E, V>(
     mut verify_final: V,
     verbose: bool,
     cancellation: &std::sync::atomic::AtomicBool,
+    slots: &ModelSlots,
 ) -> RunStatus
 where
     M: Model,
@@ -110,9 +139,13 @@ where
             _ => { session.status = RunStatus::Failed; return session.status; }
         }
     }
+    // Bind a deadline at instantiation. Descendants inherit the same value.
+    if session.deadline_ms.is_none() {
+        session.deadline_ms = Some(now_ms().saturating_add(120_000));
+    }
     // Record initial Task declaration event if fresh session
     if session.events.len() == 1 && session.status == RunStatus::Running {
-        session.events[0].payload = serde_json::json!({"task":session.task,"id":session.id,"budget":session.budget,"acceptance":session.acceptance_criteria,"plan":session.plan,"authority":session.authority,"context_steps":session.context_steps});
+        session.events[0].payload = serde_json::json!({"task":session.task,"id":session.id,"budget":session.budget,"acceptance":session.acceptance_criteria,"plan":session.plan,"authority":session.authority,"context_steps":session.context_steps,"deadline_ms":session.deadline_ms});
         if let Some(task_event) = session.events.first() {
             if task_event.kind == EventKind::Task {
                 if let Some(ref mut s) = store {
@@ -123,9 +156,9 @@ where
     }
 
     while session.status == RunStatus::Running {
-        if cancellation.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancellation.load(std::sync::atomic::Ordering::Relaxed) || session.deadline_ms.is_some_and(|deadline| now_ms() >= deadline) {
             session.status = RunStatus::Failed;
-            record_event(session, &mut store, EventKind::Status, serde_json::json!({"status":"Failed","reason":"cancelled"}));
+            record_event(session, &mut store, EventKind::Status, serde_json::json!({"status":"Failed","reason":"cancelled or deadline expired"}));
             return session.status;
         }
         // Gate 1: Stopping rules (step count & failure thresholds)
@@ -146,18 +179,24 @@ where
 
         let model_start = std::time::Instant::now();
         let messages = build_messages(session, tools, context_cfg);
+        let Some(slot) = slots.acquire(cancellation, session.deadline_ms) else {
+            session.status = RunStatus::Failed;
+            record_event(session,&mut store,EventKind::Status,serde_json::json!({"status":"Failed","reason":"inference slot cancelled or deadline expired"}));
+            return session.status;
+        };
         session.budget.increment_step();
         if !record_event(session, &mut store, EventKind::ModelRequest, serde_json::json!({"budget":session.budget})) { return session.status; }
         let decision_res = model.complete_request(&messages, tools).map(|completion| {
             record_event(session, &mut store, EventKind::Usage, serde_json::to_value(completion.usage).expect("serializable usage"));
             completion.decision
         });
+        drop(slot);
         let model_duration = model_start.elapsed();
 
         if session.status != RunStatus::Running { return session.status; }
-        if cancellation.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancellation.load(std::sync::atomic::Ordering::Relaxed) || session.deadline_ms.is_some_and(|deadline| now_ms() >= deadline) {
             session.status = RunStatus::Failed;
-            record_event(session, &mut store, EventKind::Status, serde_json::json!({"status":"Failed","reason":"cancelled","budget":session.budget}));
+            record_event(session, &mut store, EventKind::Status, serde_json::json!({"status":"Failed","reason":"cancelled or deadline expired","budget":session.budget}));
             return session.status;
         }
         let step = session.budget.current_step;
@@ -310,6 +349,7 @@ where
         |_| Ok(()),
         false,
         &std::sync::atomic::AtomicBool::new(false),
+        &ModelSlots::default(),
     )
 }
 
@@ -336,6 +376,7 @@ where
         |_| Ok(()),
         false,
         &std::sync::atomic::AtomicBool::new(false),
+        &ModelSlots::default(),
     )
 }
 
@@ -354,14 +395,14 @@ where
     C: Computer,
 {
 
-    run_child(session, model, registry, context_cfg, store, computer, granted_caps, 0, &std::sync::atomic::AtomicBool::new(false))
+    run_child(session, model, registry, context_cfg, store, computer, granted_caps, 0, &std::sync::atomic::AtomicBool::new(false), &ModelSlots::default())
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_child<M: Model, C: Computer>(
     session: &mut Session, model: &mut M, registry: &ToolRegistry, context_cfg: &ContextConfig,
     store: &mut JsonlStore, computer: &C, granted_caps: &HashSet<Capability>,
-    depth: usize, cancellation: &std::sync::atomic::AtomicBool,
+    depth: usize, cancellation: &std::sync::atomic::AtomicBool, slots: &ModelSlots,
 ) -> RunStatus {
     let criteria = session.acceptance_criteria.clone();
     let mut sorted_caps = granted_caps.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>();
@@ -378,7 +419,7 @@ pub(crate) fn run_child<M: Model, C: Computer>(
         session, model, &visible_tools, context_cfg, Some(store),
         |session, model, name, args| {
             if matches!(name, "spawn" | "launch_harness" | "status" | "join" | "cancel") {
-                let result = children.borrow_mut().dispatch(cancellation, session, model, name, args, granted_caps)?;
+                let result = children.borrow_mut().dispatch(cancellation, slots, session, model, name, args, granted_caps)?;
                 if name == "join" {
                     if let Some(destination) = args["destination"].as_str() {
                         let evidence: serde_json::Value = serde_json::from_str(&result).map_err(|e|e.to_string())?;
@@ -406,5 +447,6 @@ pub(crate) fn run_child<M: Model, C: Computer>(
         },
         true,
         cancellation,
+        slots,
     )
 }

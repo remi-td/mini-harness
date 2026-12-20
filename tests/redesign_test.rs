@@ -199,3 +199,20 @@ fn remote_worker_protocol_uses_json_stdin() {
         "fixture"
     );
 }
+
+#[test]
+fn journal_has_one_writer_and_rejects_bad_event_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let mut store = JsonlStore::new(&path).unwrap();
+    assert!(JsonlStore::new(&path).is_err());
+    let wrong = Event {
+        id: 2,
+        timestamp_ms: 0,
+        kind: EventKind::Task,
+        payload: json!({"task":"wrong"}),
+    };
+    assert!(store.append(&wrong).is_err());
+    drop(store);
+    assert!(JsonlStore::new(&path).is_ok());
+}

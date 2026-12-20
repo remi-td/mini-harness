@@ -187,7 +187,7 @@ fn run_demo_1(live: bool, model_override: Option<String>) {
     println!("=== Mini-Harness: Session 1 Demo (The Loop) ===");
     let mut session = Session::new(
         "sess-1",
-        "Inspect config.json and report what db_host is configured.",
+        "Use read_file with a path argument to inspect config.json and report what db_host is configured.",
         5,
     );
 

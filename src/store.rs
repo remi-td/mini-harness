@@ -197,6 +197,7 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
         session.plan = serde_json::from_value(first_event.payload["plan"].clone()).map_err(StoreError::Serialization)?;
         session.authority = first_event.payload.get("authority").filter(|v| !v.is_null()).cloned();
         session.context_steps = serde_json::from_value(first_event.payload["context_steps"].clone()).map_err(StoreError::Serialization)?;
+        session.deadline_ms = first_event.payload["deadline_ms"].as_u64();
     }
     session.events = events.to_vec();
     session.turns.clear();

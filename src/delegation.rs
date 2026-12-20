@@ -47,6 +47,7 @@ impl Children {
     pub fn dispatch(
         &mut self,
         cancellation: &AtomicBool,
+        slots: &crate::controller::ModelSlots,
         session: &mut Session,
         model: &mut impl Model,
         name: &str,
@@ -96,6 +97,7 @@ impl Children {
                     path: path.clone(),
                     expected,
                 });
+            child_session.deadline_ms = session.deadline_ms;
             let mut child_caps = caps.clone();
             // The child workspace uses the trusted-local backend. Do not move
             // executable authority from a remote isolated worker into the host.
@@ -104,6 +106,7 @@ impl Children {
             let cancel = Arc::new(AtomicBool::new(false));
             let token = cancel.clone();
             let depth = self.depth + 1;
+            let slots = slots.clone();
             let worker = std::thread::spawn(move || {
                 let started = std::time::Instant::now();
                 let start_ms = std::time::SystemTime::now()
@@ -120,6 +123,7 @@ impl Children {
                     &child_caps,
                     depth,
                     &token,
+                    &slots,
                 );
                 let artifact = if status == RunStatus::Completed {
                     Some(

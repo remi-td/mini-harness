@@ -269,6 +269,9 @@ pub struct Session {
     pub context_steps: Option<Vec<usize>>,
     #[serde(default)]
     pub authority: Option<serde_json::Value>,
+    /// Absolute deadline inherited by descendants.
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
 }
 
 impl Session {
@@ -293,6 +296,7 @@ impl Session {
             acceptance_criteria: AcceptanceCriteria::default(),
             context_steps: None,
             authority: None,
+            deadline_ms: None,
         }
     }
 
