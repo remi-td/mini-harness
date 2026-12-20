@@ -239,4 +239,79 @@ fn journal_has_one_writer_and_rejects_bad_event_sequence() {
     assert!(store.append(&wrong).is_err());
     drop(store);
     assert!(JsonlStore::new(&path).is_ok());
+    std::fs::write(&path, b"{").unwrap();
+    assert!(JsonlStore::read_events(&path).is_err());
+    assert!(JsonlStore::new(&path).is_err());
+}
+
+#[test]
+fn context_selection_keeps_latest_observation_without_rewriting_history() {
+    let mut session = Session::new("context", "Select evidence", 8);
+    for step in 1..=4 {
+        session.turns.push(mini_harness::types::Turn {
+            step,
+            decision: Decision::tool_call(format!("c{step}"), "read_file", json!({})),
+            observation: Some(format!("evidence-{step}")),
+        });
+    }
+    session.context_steps = Some(vec![1]);
+    let messages = build_messages(
+        &session,
+        &[],
+        &ContextConfig {
+            max_recent_turns: 2,
+        },
+    );
+    let view = messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(view.contains("evidence-1"));
+    assert!(view.contains("evidence-4"));
+    assert!(!view.contains("evidence-2"));
+    assert!(!view.contains("evidence-3"));
+    assert_eq!(session.turns.len(), 4);
+}
+
+#[test]
+fn compact_file_operations_and_search_enforce_workspace_rules() {
+    use mini_harness::{
+        computer::{Computer, LocalComputer},
+        tools::{Capability, ToolRegistry},
+    };
+    use std::{collections::HashSet, os::unix::fs::symlink};
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("outside"), "hidden-needle").unwrap();
+    symlink(outside.path(), root.path().join("escape")).unwrap();
+    let computer = LocalComputer::new(root.path()).unwrap();
+    let registry = ToolRegistry::new();
+    let caps = HashSet::from([Capability::ReadFile, Capability::SearchText]);
+    assert!(registry
+        .dispatch(
+            "file",
+            &json!({"op":"write","path":"new","content":"bad"}),
+            &caps,
+            &computer
+        )
+        .is_err());
+    assert!(registry
+        .dispatch(
+            "file",
+            &json!({"op":"read","path":"escape/outside"}),
+            &caps,
+            &computer
+        )
+        .is_err());
+    assert!(!registry
+        .dispatch(
+            "search",
+            &json!({"query":"hidden-needle"}),
+            &caps,
+            &computer
+        )
+        .unwrap()
+        .contains("outside"));
+    assert!(computer.write_file("escape/new", "bad").is_err());
 }

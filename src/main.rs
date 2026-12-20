@@ -102,6 +102,9 @@ enum Commands {
         input: String,
         #[arg(long)]
         journal: PathBuf,
+        /// Separately authorize temporary generated code on this isolated SSH worker.
+        #[arg(long)]
+        scratch_ssh: Option<String>,
         #[arg(long)]
         live: bool,
         #[arg(long)]
@@ -146,10 +149,11 @@ fn main() {
         Commands::Invoke { repository, revision, input } => {
             match mini_harness::limbs::invoke(&repository,&revision,input) { Ok(evidence) => println!("{evidence}"), Err(e) => { eprintln!("{e}"); std::process::exit(1); } }
         }
-        Commands::Reuse { repository, revision, input, journal, live, model } => {
+        Commands::Reuse { repository, revision, input, journal, live, model, scratch_ssh } => {
             let decisions = vec![Decision::tool_call("run","run",serde_json::json!({"args":[input]})),Decision::final_answer("Reconciled")];
             let mut model = get_model(live,model,decisions);
-            match mini_harness::limbs::reuse(&repository,&revision,&input,&mut model,&journal) {
+            let scratch = scratch_ssh.map(|host|mini_harness::ssh::SshComputer::new(host).expect("invalid SSH host"));
+            match mini_harness::limbs::reuse_with_scratch(&repository,&revision,&input,&mut model,&journal,scratch.as_ref()) {
                 Ok(evidence)=>println!("{evidence}"),
                 Err(error)=>{eprintln!("{error}");std::process::exit(1);}
             }

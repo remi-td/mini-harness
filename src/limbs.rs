@@ -524,6 +524,19 @@ pub fn reuse<M: crate::model::Model>(
     model: &mut M,
     journal_path: &Path,
 ) -> Result<Value, String> {
+    reuse_with_scratch(repository, revision, input, model, journal_path, None)
+}
+
+/// Frozen capabilities can coexist with separately authorized temporary Rust
+/// computation on an isolated, pre-provisioned remote worker.
+pub fn reuse_with_scratch<M: crate::model::Model>(
+    repository: &Path,
+    revision: &str,
+    input: &str,
+    model: &mut M,
+    journal_path: &Path,
+    scratch: Option<&crate::ssh::SshComputer>,
+) -> Result<Value, String> {
     use crate::{
         context::ContextConfig,
         controller::run_with_proof,
@@ -543,7 +556,7 @@ pub fn reuse<M: crate::model::Model>(
     let policy = LimbPolicy {
         revision: revision.into(),
         morph: false,
-        generated_code: false,
+        generated_code: scratch.is_some(),
     };
     let mut session = Session::new(
         "reuse",
@@ -557,15 +570,47 @@ pub fn reuse<M: crate::model::Model>(
         required_capability: Capability::RunRetained,
         input_schema: json!({"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}}},"required":["args"]}),
     };
+    let mut tools = vec![tool];
+    if scratch.is_some() {
+        tools.push(ToolSpec {
+            name:"write_scratch".into(),description:"Write a temporary file in the isolated remote workspace.".into(),
+            required_capability:Capability::WriteFile,
+            input_schema:json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]})
+        });
+        tools.push(ToolSpec {
+            name:"run_generated".into(),description:"Run the separately authorized temporary remote Cargo package.".into(),
+            required_capability:Capability::RunGeneratedCode,
+            input_schema:json!({"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}}},"required":["args"]})
+        });
+    }
     let mut journal = JsonlStore::new(journal_path).map_err(|e| e.to_string())?;
     let proof = std::cell::RefCell::new(None::<Value>);
     let status = run_with_proof(
         &mut session,
         model,
-        &[tool],
+        &tools,
         &ContextConfig::default(),
         &mut journal,
         |name, args| {
+            if name == "write_scratch" {
+                let computer = scratch.ok_or("temporary code denied")?;
+                computer
+                    .write_file(
+                        args["path"].as_str().ok_or("missing path")?,
+                        args["content"].as_str().ok_or("missing content")?,
+                    )
+                    .map_err(|e| e.to_string())?;
+                return Ok("Temporary file written".into());
+            }
+            if name == "run_generated" {
+                let computer = scratch.ok_or("temporary code denied")?;
+                let arguments: Vec<String> =
+                    serde_json::from_value(args["args"].clone()).map_err(|e| e.to_string())?;
+                let result = computer
+                    .run_package(&arguments)
+                    .map_err(|e| e.to_string())?;
+                return serde_json::to_string(&result).map_err(|e| e.to_string());
+            }
             if name != "run" {
                 return Err("frozen policy denies this action".into());
             }
