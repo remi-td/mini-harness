@@ -72,6 +72,8 @@ pub enum ComputerError {
     CommandDisallowed(String),
     /// Low-level filesystem or process I/O failure.
     Io(String),
+    /// The transport failed after an effect may have been executed.
+    Unresolved(String),
 }
 
 impl std::fmt::Display for ComputerError {
@@ -85,6 +87,7 @@ impl std::fmt::Display for ComputerError {
                 write!(f, "Policy denied: command '{cmd}' is not in allowlist")
             }
             ComputerError::Io(err) => write!(f, "IO error: {err}"),
+            ComputerError::Unresolved(err) => write!(f,"unresolved_effect: {err}"),
         }
     }
 }
@@ -130,6 +133,13 @@ pub trait Computer {
 
     /// Execute the project's test suite via an allowlisted test runner (`cargo test`).
     fn run_tests(&self, target: Option<&str>) -> Result<CommandOutput, ComputerError>;
+    fn run_tests_controlled(&self, target: Option<&str>, _timeout: std::time::Duration, _cancel: &std::sync::atomic::AtomicBool) -> Result<CommandOutput, ComputerError> {
+        self.run_tests(target)
+    }
+    fn run_package_controlled(&self, args: &[String], _timeout: std::time::Duration, _cancel: &std::sync::atomic::AtomicBool) -> Result<CommandOutput, ComputerError> {
+        self.run_package(args)
+    }
+    fn trusted_local_execution(&self) -> bool { false }
 
     /// Create or overwrite a file within the workspace.
     fn write_file(&self, path: &str, content: &str) -> Result<(), ComputerError>;
@@ -372,6 +382,12 @@ impl Computer for LocalComputer {
     /// Instead, directly invokes `cargo test` and sanitizes the optional target filter
     /// to disallow shell operators (`;`, `&`, `|`, `-`).
     fn run_tests(&self, target: Option<&str>) -> Result<CommandOutput, ComputerError> {
+        self.run_tests_controlled(target, std::time::Duration::from_secs(60), &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    fn trusted_local_execution(&self) -> bool { true }
+
+    fn run_tests_controlled(&self, target: Option<&str>, timeout: std::time::Duration, cancel: &std::sync::atomic::AtomicBool) -> Result<CommandOutput, ComputerError> {
         let mut cmd = Command::new("cargo");
         cmd.arg("test");
         cmd.current_dir(&self.root);
@@ -387,8 +403,8 @@ impl Computer for LocalComputer {
         }
 
         let mut output = crate::process::execute(
-            &mut cmd, self.max_output_bytes, std::time::Duration::from_secs(60),
-            &std::sync::atomic::AtomicBool::new(false),
+            &mut cmd, self.max_output_bytes, timeout.min(std::time::Duration::from_secs(60)),
+            cancel,
         ).map_err(|e| ComputerError::Io(e.to_string()))?;
         let (stdout, a) = self.bound_output(&output.stdout);
         let (stderr, b) = self.bound_output(&output.stderr);
@@ -457,6 +473,9 @@ impl Computer for LocalComputer {
 }
 
 impl Computer for Box<dyn Computer> {
+    fn trusted_local_execution(&self) -> bool { (**self).trusted_local_execution() }
+    fn run_tests_controlled(&self, target:Option<&str>, timeout:std::time::Duration, cancel:&std::sync::atomic::AtomicBool) -> Result<CommandOutput,ComputerError> { (**self).run_tests_controlled(target,timeout,cancel) }
+    fn run_package_controlled(&self, args:&[String], timeout:std::time::Duration, cancel:&std::sync::atomic::AtomicBool) -> Result<CommandOutput,ComputerError> { (**self).run_package_controlled(args,timeout,cancel) }
     fn list_files(&self,path:&str) -> Result<String,ComputerError> { (**self).list_files(path) }
     fn root(&self) -> &Path { (**self).root() }
     fn run_package(&self,args:&[String]) -> Result<CommandOutput,ComputerError> { (**self).run_package(args) }
@@ -465,4 +484,23 @@ impl Computer for Box<dyn Computer> {
     fn run_tests(&self,t:Option<&str>) -> Result<CommandOutput,ComputerError> { (**self).run_tests(t) }
     fn write_file(&self,p:&str,c:&str) -> Result<(),ComputerError> { (**self).write_file(p,c) }
     fn edit_file(&self,p:&str,t:&str,r:&str) -> Result<String,ComputerError> { (**self).edit_file(p,t,r) }
+}
+
+/// Applies controller deadline and cancellation to executable effects while
+/// preserving the backend's ordinary file operations.
+pub(crate) struct ControlledComputer<'a,C> {
+    pub inner: &'a C,
+    pub timeout: std::time::Duration,
+    pub cancel: &'a std::sync::atomic::AtomicBool,
+}
+
+impl<C: Computer> Computer for ControlledComputer<'_,C> {
+    fn root(&self) -> &Path { self.inner.root() }
+    fn list_files(&self,p:&str) -> Result<String,ComputerError> { self.inner.list_files(p) }
+    fn read_file(&self,p:&str,s:Option<usize>,e:Option<usize>) -> Result<String,ComputerError> { self.inner.read_file(p,s,e) }
+    fn search_text(&self,q:&str,p:Option<&str>) -> Result<String,ComputerError> { self.inner.search_text(q,p) }
+    fn run_tests(&self,t:Option<&str>) -> Result<CommandOutput,ComputerError> { self.inner.run_tests_controlled(t,self.timeout,self.cancel) }
+    fn run_package(&self,args:&[String]) -> Result<CommandOutput,ComputerError> { self.inner.run_package_controlled(args,self.timeout,self.cancel) }
+    fn write_file(&self,p:&str,c:&str) -> Result<(),ComputerError> { self.inner.write_file(p,c) }
+    fn edit_file(&self,p:&str,t:&str,r:&str) -> Result<String,ComputerError> { self.inner.edit_file(p,t,r) }
 }

@@ -53,6 +53,7 @@ impl Children {
         name: &str,
         args: &Value,
         caps: &HashSet<Capability>,
+        trusted_local_execution: bool,
     ) -> Result<String, String> {
         if !caps.contains(&Capability::LaunchHarness) {
             return Err("delegation denied".into());
@@ -133,7 +134,9 @@ impl Children {
             // The child workspace uses the trusted-local backend. Do not move
             // executable authority from a remote isolated worker into the host.
             child_caps.remove(&Capability::RunGeneratedCode);
-            child_caps.remove(&Capability::RunTests);
+            if !trusted_local_execution {
+                child_caps.remove(&Capability::RunTests);
+            }
             let cancel = Arc::new(AtomicBool::new(false));
             let token = cancel.clone();
             let depth = self.depth + 1;

@@ -285,6 +285,7 @@ where
                     }
                 };
                 let tool_duration = tool_start.elapsed();
+                let unresolved = is_error && observation.contains("unresolved_effect:");
 
                 if verbose {
                     let first_line = observation.lines().next().unwrap_or("");
@@ -314,6 +315,11 @@ where
                     decision: dec.clone(),
                     observation: Some(observation),
                 });
+                if unresolved {
+                    session.status = RunStatus::Failed;
+                    record_event(session,&mut store,EventKind::Status,serde_json::json!({"status":"Failed","reason":"unresolved external effect"}));
+                    return session.status;
+                }
             }
             Err(ModelError::MalformedOutput(raw)) => {
                 if verbose {
@@ -436,6 +442,8 @@ pub(crate) fn run_child<M: Model, C: Computer>(
     depth: usize, cancellation: &std::sync::atomic::AtomicBool, slots: &ModelSlots,
 ) -> RunStatus {
     let criteria = session.acceptance_criteria.clone();
+    let deadline = *session.deadline_ms.get_or_insert_with(||now_ms().saturating_add(120_000));
+    let remaining = || std::time::Duration::from_millis(deadline.saturating_sub(now_ms()));
     let mut sorted_caps = granted_caps.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>();
     sorted_caps.sort();
     let authority = serde_json::json!({"capabilities":sorted_caps,"workspace":computer.root(),"depth":depth});
@@ -450,7 +458,7 @@ pub(crate) fn run_child<M: Model, C: Computer>(
         session, model, &visible_tools, context_cfg, Some(store),
         |session, model, name, args| {
             if matches!(name, "spawn" | "launch_harness" | "status" | "join" | "cancel") {
-                let result = children.borrow_mut().dispatch(cancellation, slots, session, model, name, args, granted_caps)?;
+                let result = children.borrow_mut().dispatch(cancellation, slots, session, model, name, args, granted_caps, computer.trusted_local_execution())?;
                 if name == "join" {
                     if let Some(destination) = args["destination"].as_str() {
                         let evidence: serde_json::Value = serde_json::from_str(&result).map_err(|e|e.to_string())?;
@@ -466,7 +474,7 @@ pub(crate) fn run_child<M: Model, C: Computer>(
                 session.context_steps = Some(selected);
                 Ok("Context view updated".into())
             } else {
-                registry.dispatch_with_plan(name, args, granted_caps, computer, &mut session.plan).map_err(|e| e.to_string())
+                registry.dispatch_with_plan(name, args, granted_caps, &crate::computer::ControlledComputer{inner:computer,timeout:remaining(),cancel:cancellation}, &mut session.plan).map_err(|e| e.to_string())
             }
         },
         |_text| {
@@ -474,7 +482,7 @@ pub(crate) fn run_child<M: Model, C: Computer>(
             if matches!(criteria, crate::types::AcceptanceCriteria::TestsMustPass) && !granted_caps.contains(&Capability::RunTests) {
                 return Err("test verification requires execution authority".into());
             }
-            criteria.verify(computer)
+            criteria.verify(&crate::computer::ControlledComputer{inner:computer,timeout:remaining(),cancel:cancellation})
         },
         true,
         cancellation,

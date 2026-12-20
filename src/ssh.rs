@@ -31,6 +31,16 @@ impl SshComputer {
     }
 
     fn call<T: serde::de::DeserializeOwned>(&self, request: Value) -> Result<T, ComputerError> {
+        self.call_controlled(request, Duration::from_secs(75), &AtomicBool::new(false))
+    }
+
+    fn call_controlled<T: serde::de::DeserializeOwned>(
+        &self,
+        mut request: Value,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<T, ComputerError> {
+        request["timeout_ms"] = json!(timeout.min(Duration::from_secs(60)).as_millis());
         let bytes = serde_json::to_vec(&request).map_err(|e| ComputerError::Io(e.to_string()))?;
         let output = execute_with_input(
             Command::new("ssh").args([
@@ -42,19 +52,16 @@ impl SshComputer {
                 "mini-harness worker",
             ]),
             64 * 1024,
-            Duration::from_secs(75),
-            &AtomicBool::new(false),
+            timeout.min(Duration::from_secs(75)),
+            cancel,
             Some(&bytes),
         )
-        .map_err(|e| ComputerError::Io(e.to_string()))?;
+        .map_err(|e| ComputerError::Unresolved(e.to_string()))?;
         if output.exit_code != 0 || output.truncated {
-            return Err(ComputerError::Io(format!(
-                "remote operation unresolved: {}",
-                output.stderr
-            )));
+            return Err(ComputerError::Unresolved(output.stderr));
         }
-        let answer: Result<T, String> =
-            serde_json::from_str(&output.stdout).map_err(|e| ComputerError::Io(e.to_string()))?;
+        let answer: Result<T, String> = serde_json::from_str(&output.stdout)
+            .map_err(|e| ComputerError::Unresolved(e.to_string()))?;
         answer.map_err(ComputerError::Io)
     }
 }
@@ -64,6 +71,22 @@ impl Computer for SshComputer {
     }
     fn run_package(&self, args: &[String]) -> Result<CommandOutput, ComputerError> {
         self.call(json!({"op":"run","args":args}))
+    }
+    fn run_package_controlled(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<CommandOutput, ComputerError> {
+        self.call_controlled(json!({"op":"run","args":args}), timeout, cancel)
+    }
+    fn run_tests_controlled(
+        &self,
+        target: Option<&str>,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<CommandOutput, ComputerError> {
+        self.call_controlled(json!({"op":"test","target":target}), timeout, cancel)
     }
     fn root(&self) -> &Path {
         Path::new("remote-workspace")
@@ -109,6 +132,8 @@ pub fn worker() -> Result<(), String> {
         return Err("request too large".into());
     }
     let request: Value = serde_json::from_slice(&input).map_err(|e| e.to_string())?;
+    let timeout =
+        Duration::from_millis(request["timeout_ms"].as_u64().unwrap_or(60_000).min(60_000));
     let arg = |key: &str| {
         request[key]
             .as_str()
@@ -142,14 +167,14 @@ pub fn worker() -> Result<(), String> {
                         .args(["run", "--locked", "--offline", "--"])
                         .args(arguments),
                     4096,
-                    Duration::from_secs(60),
+                    timeout,
                     &AtomicBool::new(false),
                 )
                 .map_err(|e| e.to_string())?;
                 Ok(json!(output))
             }
             "test" => computer
-                .run_tests(request["target"].as_str())
+                .run_tests_controlled(request["target"].as_str(), timeout, &AtomicBool::new(false))
                 .map(|r| json!(r))
                 .map_err(|e| e.to_string()),
             _ => Err("unsupported operation".into()),

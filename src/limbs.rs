@@ -270,6 +270,8 @@ fn run_package(root: &Path, revision: &str, args: &[String]) -> Result<Value, St
     )?;
     cargo(root, &["build", "--locked", "--offline"])?;
     let binary = root.join("target/debug/reconcile");
+    let binary_sha256 = digest(&binary)?;
+    let started = std::time::Instant::now();
     let output = execute(
         Command::new(&binary)
             .current_dir(root)
@@ -283,11 +285,12 @@ fn run_package(root: &Path, revision: &str, args: &[String]) -> Result<Value, St
     if output.exit_code != 0 || output.truncated {
         return Err(output.stderr);
     }
-    if original_source != source_digests(root)? {
-        return Err("package source changed during execution".into());
+    if original_source != source_digests(root)? || binary_sha256 != digest(&binary)? {
+        return Err("package source or executable changed during execution".into());
     }
+    let duration_ms = started.elapsed().as_millis();
     Ok(
-        json!({"source_revision":revision,"lock_sha256":digest(&root.join("Cargo.lock"))?,"binary_sha256":digest(&binary)?,"dependencies":serde_json::from_str::<Value>(&metadata).map_err(|e| e.to_string())?,"args":args,"stdout":output.stdout,"exit_code":output.exit_code}),
+        json!({"source_revision":revision,"lock_sha256":digest(&root.join("Cargo.lock"))?,"binary_sha256":binary_sha256,"duration_ms":duration_ms,"dependencies":serde_json::from_str::<Value>(&metadata).map_err(|e| e.to_string())?,"args":args,"stdout":output.stdout,"exit_code":output.exit_code}),
     )
 }
 
