@@ -17,7 +17,7 @@ The series is structured as four independent but cumulative 60–90 minute theor
 1. The loop — build the smallest agent: model decision → tool action → observation → final answer.
 2. The action boundary — introduce typed tools, capability allowlists, and a constrained agent computer.
 3. State and context — add durable event history, replay/resume, bounded context, and stopping rules.
-4. Long work and proof — add optional checklists, evidence-based completion, safe edits, evaluation, and self-invocation as the lean form of delegation.
+4. Long work and proof — add optional checklists, evidence-based completion, safe edits, evaluation, recursive parallel delegation and frozen capability inheritance.
 
 For each session we have:
 1. A single markdown file with the explanation: what's the objective, why does this matter, a functional specification of what we implement, the key challenges we need to solve, design choices we make and patterns we use, the pseudo code (or functional flow diagram) with links to the actual code. Build instructions. Conclusion (what we learned). Next steps and exploration (invite users to bend, break and expand certain things with interesting ideas).
@@ -27,7 +27,8 @@ Each of the 4 code iteration may be versinned under a separate branch with the m
 
 ## Principles
 
-The governing principle is Ockham’s razor: teach only what is necessary for a modern harness to genuinely be a harness. Planning, memory, MCP, UI, plugins, and multi-agent work are presented as later layers—not mysterious prerequisites.
+Bind authority early, bind strategy late, retain verified functional knowledge as ordinary Cargo packages, and verify results independently. The governing principle is Ockham’s razor: teach only what is necessary for a modern harness to genuinely be a harness. Planning, memory, MCP, UI, plugins, and multi-agent work are presented as later layers—not mysterious prerequisites.
 
 ## Detailed specification
 In @ai-harness-functional-spec-and-curriculum.md
+The [redesign specification](redesign.md) defines the revised gates, synthetic task family, and limitations. Local fixtures are trusted. Autonomous generated code requires provisioned OS isolation.

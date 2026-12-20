@@ -221,7 +221,7 @@ An item names an objective, an acceptance condition, and event references as evi
 
 ### Self-invocation (the whole sub-agent story)
 
-If delegation is needed, expose a single `launch_harness(goal, inputs, budget, capability_subset)` tool. It starts the same binary with a new session, restricted context, separate computer/worktree, and a smaller or equal capability profile. The child returns bounded artifacts and evidence. The parent verifies those against its own acceptance condition.
+If delegation is needed, expose spawn, status, join, and cancel. A worker thread executes the same controller with a new session, independent model, journal and workspace, inherited capabilities, and reserved steps. The parent receives the checked artifact on join.
 
 This is cleaner than introducing a manager/worker framework. Start sequentially; add concurrency only for genuinely independent work. The relevant controls—budget inheritance, isolation, cancellation, and artifact validation—belong in the launch tool’s contract.
 
@@ -237,8 +237,8 @@ Each session ends with a working, testable program. The code is intentionally st
 |---|---|---|---|---|
 | **1. The loop** | How does a model become an agent? | State machine; `decide → act → observe`; typed decisions; deterministic tests; model versus harness roles. | A Rust CLI with a **fake model** and fake `read_file`: it performs `task → tool call → observation → final`. | A unit test replays a predefined trajectory and proves the controller, not the model, drove the turns. |
 | **2. The action boundary** | How does an agent act without getting arbitrary authority? | Tool schemas; validation; normalization of errors; capability allowlist; policy versus prompt; agent computer as an execution boundary. | Real `read_file`, `search_text`, and fixed `run_tests` tools, rooted in a disposable `/work`; return `capability_missing` for absent tools. | Tests reject `../../` traversal, malformed arguments, arbitrary commands, and a denied capability; normal tool output is bounded. |
-| **3. State and context** | How can an agent work beyond one short transcript? | Append-only events; replay; context selection; trust ordering; budgets, retries, and resumability; evidence versus self-report. | JSONL event store, `replay_session`, deterministic context renderer, step/failure limits, and resume after an interrupted tool result. | A fixture demonstrates the same outcome before/after replay and deterministic stop after budget exhaustion. |
-| **4. Long work and proof** | How does a harness manage a multi-step task without micromanaging the model? | Typed checklist as optional state; acceptance conditions; external verification; safe bounded edits; evaluation; self-invocation as delegation. | `update_plan` plus one bounded `edit_file` tool and test-after-edit acceptance; a 10-task local evaluation runner. Optionally add sequential `launch_harness` as a stretch exercise. | The agent completes a small bug fix only when diff + test evidence verify it; the evaluation report exposes pass rate, tool count, denials, and failures. |
+| **3. State and context** | How can an agent work beyond one short transcript? | Append-only events; replay; context selection; trust ordering; budgets, retries, and resumability; evidence versus self-report. | JSONL event store, `replay_session`, fixed or model-selected context view, step/failure limits, and refuse unresolved effects. | A fixture demonstrates the same outcome before/after replay and deterministic stop after budget exhaustion. |
+| **4. Long work and proof** | How does a harness manage a multi-step task without micromanaging the model? | Typed checklist as optional state; acceptance conditions; external verification; safe bounded edits; evaluation; self-invocation as delegation. | `update_plan` plus one bounded `edit_file` tool and test-after-edit acceptance; a 10-task local evaluation runner. Add concurrent child controllers and demonstrate pinned package retention. | The agent completes a small bug fix only when diff + test evidence verify it; the evaluation report exposes pass rate, tool count, denials, and failures. |
 
 ### Session 1 — The loop (75 minutes)
 
@@ -300,3 +300,7 @@ They have not recreated Codex or Claude Code. They have a smaller and more valua
 ## 9. One-sentence specification
 
 > Build a sessionful Rust program that presents a model with bounded task context and a small typed capability catalogue, validates each requested effect, executes only within a pre-provisioned computer, records normalized observations durably, and terminates under explicit budget and evidence rules.
+
+## Revised architecture and acceptance
+
+See [redesign.md](redesign.md) for the revised milestone gates and empirical pilot. Session and computer lifetimes are independent of durable capability revisions. Session 1 adds structured message requests and usage, Session 2 bounds process execution and supports a pre-provisioned SSH worker, Session 3 journals charged requests and effect intents and materializes retained Git source, and Session 4 demonstrates recursive concurrent workers, explicit artifact checks, and pinned frozen invocation. Local fixtures use trusted code; remote isolation must be supplied by the administrator.

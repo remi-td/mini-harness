@@ -14,8 +14,8 @@ The course is structured into four independent but cumulative theory-and-code se
 | # | Session Guide | Central Systems Question | Concepts Learned | Milestone Built |
 |---|---|---|---|---|
 | **1** | [**The Loop**](sessions/01-the-loop.md) | How does a model become an agent? | State machines, typed `Decision`s, `decide → act → observe`, deterministic tests, fake models | Minimal control loop, state transitions, syntax error recovery |
-| **2** | [**The Action Boundary**](sessions/02-the-action-boundary.md) | How does an agent act without arbitrary authority? | Capability allowlists, schema validation, sandboxed `Agent Computer`, path traversal defense, output caps | Pre-authorized permissions, directory isolation, allowlisted execution |
-| **3** | [**State and Context**](sessions/03-state-and-context.md) | How does an agent work beyond short transcripts? | Event-sourcing, JSONL audit logs, deterministic replay, sliding context windows, failure budgets | Append-only store, session replay, resumption after crashes |
+| **2** | [**The Action Boundary**](sessions/02-the-action-boundary.md) | How does an agent act without arbitrary authority? | Capability allowlists, schema validation, workspace-scoped `Computer`, path traversal defense, output caps | Pre-authorized permissions, workspace separation, allowlisted execution |
+| **3** | [**State and Context**](sessions/03-state-and-context.md) | How does an agent work beyond short transcripts? | Event-sourcing, JSONL audit logs, deterministic replay, sliding context windows, failure budgets | Append-only store, session replay, safe replay of recorded effects |
 | **4** | [**Long Work and Proof**](sessions/04-long-work-and-proof.md) | How do we ensure work is complete without micromanagement? | External verification gates, typed plan checklists, safe bounded edits, 10-task evaluation benchmark | Evidence-based completion, safe edits, benchmark report, self-invocation |
 
 > 🦀 **New to Rust?** Follow along with the [**Rust Companion Guide**](sessions/rust-companion-guide.md), which introduces the Rust mental model, ownership, enums, traits, lifetimes, and ecosystem tools progressively across each of the 4 sessions.
@@ -42,7 +42,7 @@ task + prior facts → build context → model decision
 2. **Context Construction**: A curated, bounded view of state is supplied to the model at each turn.
 3. **Decision Protocol**: The model can either finish or request one typed tool.
 4. **Tool Contract & Policy**: Request arguments are validated; tool permissions are code-enforced.
-5. **Agent Computer**: Tools operate inside a named, constrained workspace, never the ambient host.
+5. **Agent Computer**: Tools operate inside a named, constrained workspace, using the OS authority of its execution environment.
 6. **Observation & Event Record**: Results are normalized, bounded, and appended to durable history.
 7. **Controller & Stopping Rules**: The harness owns loop termination, budgets, and verification gates.
 
@@ -83,7 +83,7 @@ cargo run -- demo 4 --live --model anthropic/claude-3.5-sonnet
 
 ### 3. Run Custom Autonomous Tasks Live
 
-You can task the harness with solving arbitrary coding tasks in a sandboxed workspace:
+Run a live task against a local workspace with file operations. Local execution shares the host identity; use trusted workspaces.
 
 ```bash
 cargo run -- run "Inspect the workspace, find all TODO comments in src/, and summarize them"
@@ -113,7 +113,7 @@ Output:
 7    | Error Threshold Halt             | PASS     | 2      | BudgetExhausted
 8    | Plan Tracking                    | PASS     | 2      | Completed
 9    | Verified Bug Fix                 | PASS     | 3      | Completed
-10   | Self-Invocation Delegation       | PASS     | 2      | Completed
+10   | Parallel child sessions          | PASS     | 5      | Completed
 --------------------------------------------------------------------------
 Summary: 10/10 tasks passed (100.0% pass rate)
 ==========================================================================
@@ -124,7 +124,7 @@ Summary: 10/10 tasks passed (100.0% pass rate)
 ```bash
 cargo test
 ```
-Executes all 17 integration tests across the four sessions verifying loop control, security boundaries, file creation and mutations, replay identity, and evidence verification.
+Executes the integration tests across the four sessions verifying loop control, security boundaries, file creation and mutations, replay identity, and evidence verification.
 
 ---
 
@@ -132,7 +132,7 @@ Executes all 17 integration tests across the four sessions verifying loop contro
 
 When working with modern agentic harnesses, execution latency comes from two radically different layers:
 1. **Model Generation Latency**: Foundation models (such as `deepseek-flash` with internal reasoning tokens) generate thought chains before outputting decisions, typically taking **2 to 15 seconds** per turn over the network.
-2. **Tool Execution Latency**: Sandboxed computer tools (`read_file`, `write_file`, `edit_file`, `search_text`) run locally on native hardware in **microseconds to milliseconds** (typically 50µs to 2ms).
+2. **Tool Execution Latency**: Workspace computer tools (`read_file`, `write_file`, `edit_file`, `search_text`) run locally on native hardware in **microseconds to milliseconds** (typically 50µs to 2ms).
 
 `mini-harness` instruments both layers using `std::time::Instant` and timestamps events in milliseconds:
 ```text
@@ -152,13 +152,13 @@ Total Duration    : 10.29s
 Audit Log         : ".../audit.jsonl"
 =======================================================
 ```
-This gives operators real-time feedback at every step, ensures the harness never appears frozen during network reasoning calls, and records millisecond-precision timing in the append-only JSONL audit log.
+This gives operators real-time feedback at every step, and records millisecond timestamps in the append-only JSONL audit log.
 
 ---
 
 ## Exploring by Git Branches
 
-Each session is preserved as a clean, stand-alone git branch so you can study the code incrementally:
+The original educational checkpoints are preserved as Git branches. The redesign checkpoints are cumulative commits on the feature branch.
 
 ```bash
 # Inspect only Session 1 (The Loop)
@@ -185,7 +185,7 @@ git checkout main
 src/
 ├── types.rs       # Canonical types: Session, Budget, Decision, Event, RunStatus
 ├── model.rs       # Model trait, robust decision parser, FakeModel, OpenRouterModel
-├── computer.rs    # Computer trait & LocalComputer (sandbox, path traversal defense)
+├── computer.rs    # Computer trait & LocalComputer (workspace path defense)
 ├── tools.rs       # ToolSpec, ToolRegistry, Capability allowlist (read/write/edit/search/test/plan/subagent)
 ├── store.rs       # JsonlStore (append-only events) and replay_session
 ├── context.rs     # Bounded context builder with sliding-window compaction
@@ -200,8 +200,48 @@ src/
 
 ## Principles & Ablation (Ockham's Razor)
 
-- **Synchronous and Causal**: No async runtime or background message brokers. Causality is 100% visible: `while session.status == Running`.
+- **Causal loops and parallel children**: Each session uses the same blocking loop. Owned models and worker threads allow independent sessions to overlap.
 - **Zero Microservices**: Runs in a single lightweight process.
 - **Events over Transcripts**: Transcripts are ephemeral views; JSONL events are truth.
 - **Proof over Prose**: An LLM saying *"I fixed it"* is unproven; environment test exit codes are proof.
 - **Transparent Latency**: Clear wall-clock measurement distinguishes model thinking time from tool execution time.
+
+## Late binding and executable knowledge
+
+Authority is set when a session begins. The model chooses when to read, edit, search, delegate, plan, select prior observations or propose completion. It receives structured messages and provider usage is journaled where available. The [redesign specification](redesign.md) describes the acceptance gates.
+
+Run the four offline checkpoints:
+
+```bash
+cargo run --locked -- demo 1
+cargo run --locked -- demo 2
+cargo run --locked -- demo 3
+cargo run --locked -- demo 4
+cargo run --locked -- eval
+```
+
+The reconciliation fixture illustrates two ordinary Cargo packages. A scripted controller writes source, the controller tests the candidate against independently specified examples, then atomically advances a bare Git repository. The development computer directory is removed, and a fresh session rebuilds the pinned revision and checks a held-out result. Use a new directory to retain the source and journals beyond the demo:
+
+```bash
+cargo run --locked -- limbs --durable /tmp/mini-harness-study
+revision=$(git --git-dir=/tmp/mini-harness-study/limbs rev-parse HEAD)
+cargo run --locked -- invoke /tmp/mini-harness-study/limbs "$revision" 30,10
+```
+
+The output includes the resolved Cargo dependency graph, lockfile SHA-256, binary SHA-256, revision and result. This local fixture executes pre-scripted trusted Rust source. It recreates the workspace and build directory on the same host. A physical computer replacement and hostile-code isolation require provisioned infrastructure.
+
+### SSH execution
+
+Install the same binary on a pre-provisioned worker reachable by SSH. Configure its worker process with `MINI_HARNESS_WORKSPACE` pointing to an assigned workspace. The remote administrator must provide filesystem, network, process and privilege isolation for builds and execution, and keep controller credentials outside the worker. SSH sends JSON over stdin to the fixed command `mini-harness worker`.
+
+```bash
+cargo run --locked -- run "Inspect the assigned files" --ssh worker.example
+cargo run --locked -- run "Test the Rust project" --ssh worker.example --run-tests
+cargo run --locked -- run "Run the workspace package" --ssh worker.example --generated-code
+```
+
+Generated-code execution also requires worker-side `MINI_HARNESS_RUN_GENERATED=1`. File operations remain available locally. No SSH host was provisioned during this implementation, so remote connectivity and OS escape tests remain pending. The controller does not provision isolation.
+
+### Research pilot
+
+See [redesign.md](redesign.md) for the synthetic task family and experiment design. The offline checks demonstrate the controller mechanics. Live-model cost, generalization, unfamiliarity detection, and security properties across independent computers require further measurements.

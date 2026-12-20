@@ -994,3 +994,10 @@ You now possess the foundational mental model required to read, modify, and exte
 1. **Explore the code:** Check out [`src/main.rs`](../src/main.rs) and see how CLI commands dispatch into each session module.
 2. **Run the benchmarks:** Execute `cargo run -- eval` to watch the 10-task verification suite grade the harness.
 3. **Add your own tool:** Try creating a new struct implementing `Tool` in `src/tools.rs` (e.g. an environment variable reader or HTTP request tool) and registering it in `ToolRegistry::default()`.
+
+## Redesign Rust practice
+
+- Session 1: see `Message`, `Completion`, optional token counts, and the `Send` bound on `Model`. Each fake model has its own decision queue.
+- Session 2: read `process.rs` for ownership of child handles, scoped threads draining pipes, and cooperative cancellation using `AtomicBool`. Read `ssh.rs` for structured transport over stdin and stdout.
+- Session 3: see `JsonlStore::append` for `sync_data`, replay for correlated events, and `limbs.rs` for Cargo lockfiles, path dependencies, and Git ref updates.
+- Session 4: read `delegation.rs` for owned worker state, `JoinHandle`, `Arc<AtomicBool>`, and `Drop` cleanup. The parent reserves child steps and can inspect or join the child without sharing its mutable context.

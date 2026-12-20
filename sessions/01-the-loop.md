@@ -72,7 +72,7 @@ In this first session, we build the minimal structure supporting the agentic loo
 
 ## 5. Design Choices and Patterns
 
-- **Synchronous, Single-Threaded Control Loop**:
+- **Synchronous Per-Session Control Loop**:
   A synchronous loop (`while session.status == Running`) makes causality and step sequencing visible and debuggable.
 - **Typed JSON Serde Tagging**:
   We use `#[serde(tag = "type", rename_all = "snake_case")]` on the `Decision` enum. This maps directly to clean, standard JSON:
@@ -89,7 +89,7 @@ In this first session, we build the minimal structure supporting the agentic loo
   - **`snake_case` over `PascalCase`:** because standard agent and tool-calling interfaces overwhelmingly use lowercase/snake_case for discriminator values (e.g., Anthropic's `"type": "tool_use"`, OpenAI's `"type": "function"`). Aligning with these pretraining priors should reduce token casing errors and syntax hallucination.
 
 - **The Pluggable `Model` Trait: `FakeModel` and `OpenRouterModel`**:
-  An agent harness must abstract the model and allow for multiple provider or vendor SDK. We define a clean, single-method trait:
+  An agent harness must abstract the model and allow for multiple provider or vendor SDK. The original compatibility method is small:
   ```rust
   pub trait Model {
       fn complete(&mut self, prompt: &str) -> Result<Decision, ModelError>;
@@ -230,7 +230,7 @@ This executes all 5 deterministic tests:
 1. **An LLM is a component, not an agent**: Autonomy comes from the loop around the model.
 2. **State belongs outside the model**: The model is a stateless text completion engine; the harness preserves truth, turn count, and budgets.
 3. **Observations must be explicit**: Every external action must return a machine-readable observation to complete the feedback loop.
-4. **Deterministic testing is practical**: Using a `FakeModel`, we can test 100% of the control logic without network calls or API tokens.
+4. **Deterministic testing is practical**: Using a `FakeModel`, we can test deterministic control paths without network calls or API tokens.
 
 ---
 
@@ -241,3 +241,7 @@ To bend and break this foundation, try these exercises:
 2. **Infinite Tool Loops**: What happens if the tool always returns the exact same observation? (Notice how the budget acts as the only defense against infinite spending).
 3. **The Unchecked Tool Vulnerability**: Look at `execute_tool` in `src/main.rs`. What happens if the model passes `path: "../../../../etc/shadow"`?  
    $\to$ *This brings us to Session 2: The Action Boundary and the Agent Computer.*
+
+## Redesign checkpoint
+
+Read [model.rs](../src/model.rs) and [context.rs](../src/context.rs). The controller passes role-separated messages via `complete_request`. Native provider function schemas and tool calls map to the same typed decisions as JSON compatibility responses. Usage counts are optional, since a provider may omit them. Each child owns its own model. Two fake models can independently wait on delayed completions in separate threads. Run `cargo run --locked -- demo 1` and `cargo test --locked --test session1_test`. The parallel timing fixture is in `eval.rs`. Explore invalid function arguments and missing usage fields before advancing.

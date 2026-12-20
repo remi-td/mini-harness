@@ -7,7 +7,7 @@ $$\text{Append-Only JSONL} \xrightarrow{\text{Replay}} \text{Session State} \xri
 
 By the end of this session, you will understand:
 - Why an LLM's conversation transcript is *not* state, but merely an ephemeral projection of state.
-- How event-sourcing (via append-only JSONL files) gives coding agents 100% causal auditability, debuggability, and crash recovery.
+- How event-sourcing (via append-only JSONL files) gives coding agents an inspectable operational history and bounded recovery.
 - How to implement session resumption so an agent can pick up where it left off after an interruption.
 - How to construct bounded context windows using trust ordering and sliding-window compaction rather than blindly appending unbounded history.
 - How deterministic stopping rules enforce budgets on step counts, execution deadlines, and tool error rates.
@@ -45,7 +45,7 @@ Given an event log on disk, the harness can reconstruct the canonical `Session` 
 $$\text{State}_N = \text{fold}(\text{Events}_{1..N})$$
 
 ### 3. Session Resumption
-If a process is interrupted (e.g., after executing step 12), the operator can restart the harness pointing at the existing `.jsonl` log. The harness replays state up to step 12 and invokes the model for step 13 as if no interruption occurred.
+If a process is interrupted (e.g., after executing step 12), the operator can restart the harness pointing at the existing `.jsonl` log. The harness can reconstruct the recorded state. An unresolved model request or tool intent stops replay with a failed status until reconciled. Legacy logs lack the original authority and budget.
 
 ### 4. Bounded Context Construction (`build_context`)
 Context is rendered following strict **Trust Ordering**:
@@ -161,14 +161,14 @@ cargo run -- demo 3
 # Live mode (with OpenRouter)
 cargo run -- demo 3 --live
 ```
-This initializes a session, executes a multi-step investigation, writes every event to a `.jsonl` audit log, reads the raw events back from disk, and proves 100% replay fidelity!
+This initializes a session, executes a multi-step investigation, writes every event to a `.jsonl` audit log, reads the raw events back from disk, and checks the recorded turn count!
 
 ### Run the Replay and Resumption Tests
 ```bash
 cargo test --test session3_test
 ```
 This validates:
-1. `test_jsonl_append_and_replay_identity`: Proves that replaying a JSONL log yields an identical `Session` state.
+1. `test_jsonl_append_and_replay_identity`: Checks recorded decisions and observations after replay.
 2. `test_budget_exhaustion_on_excessive_failures`: Verifies that repeating tool errors halt the agent before budget is wasted.
 3. `test_interrupted_session_resumption`: Simulates a crash halfway through a task, reloads state from disk, and resumes to completion.
 
@@ -189,3 +189,9 @@ This validates:
 2. **Semantic Summarization**: Replace the sliding window with an LLM summarizer that condenses older turns into a 3-bullet factual summary.
 3. **The Proof Deficit**: How do we know the agent *actually* solved the task before accepting its `Final` decision?  
    $\to$ *This leads us to Session 4: Long Work and Proof (Checklists, Safe Edits, Verification, Evaluation, and Subagents).*
+
+## Redesign checkpoint
+
+Read [store.rs](../src/store.rs) and [limbs.rs](../src/limbs.rs). A request is charged before inference, effect intents are synced before dispatch, and results include restored budget and plan state. The model can select a bounded set of prior turn numbers through `context`; the journal remains unchanged. A replay with a pending effect or untracked child fails closed.
+
+Run `cargo run --locked -- demo 3`, `cargo test --locked --test session3_test`, and `cargo run --locked -- limbs`. In the latter, Git retains two composable Cargo packages. A clean workspace rebuilds the pinned revision with a locked dependency graph and records the binary digest. Explore restoring an old revision and inspecting the resulting journal.

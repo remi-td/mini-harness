@@ -8,7 +8,7 @@ $$\text{Model Proposal} \xrightarrow{\text{Validated}} \text{Capability Policy} 
 By the end of this session, you will understand:
 - Why prompts are merely advice, whereas capability allowlists and execution boundaries are code-enforced security.
 - How to define typed tool contracts (`ToolSpec`) with schema validation.
-- How to build a sandboxed execution computer (`LocalComputer`) that rejects directory traversal attacks (e.g. `../../`).
+- How to build a workspace-scoped computer (`LocalComputer`) that rejects directory traversal attacks (e.g. `../../`).
 - Why arbitrary shell execution (`bash -c`) is an antipattern for autonomous agents, and how allowlisted commands enforce safety.
 - How output bounding protects context windows from denial-of-service blowups.
 
@@ -32,7 +32,7 @@ Many commercial demos and early naive agent frameworks simply pass model strings
 2. **Hallucinated Arguments**: Models frequently pass invalid types, missing arguments, or fabricated flags.
 3. **Context Flooding**: Reading a 50MB log file or running a command that outputs 100,000 lines will immediately exhaust model token limits and crash the session.
 
-A robust harness treats the model as an **untrusted proposing client**. The harness acts as the operating system kernel: validating arguments, checking capability permissions, executing only within a sandboxed computer, and bounding all outputs.
+A robust harness treats the model as an **untrusted proposing client**. The harness brokers its requests by validating arguments, checking capability permissions, executing only within a sandboxed computer, and bounding all outputs.
 
 ---
 
@@ -59,7 +59,7 @@ Each tool is registered with:
 - `required_capability`: The permission needed to call it.
 - `input_schema`: JSON schema specifying expected arguments and required fields.
 
-Before any tool logic executes, arguments are validated. Missing fields or type mismatches return `invalid_arguments`. The `write_file` tool automatically creates any necessary parent directories inside the workspace while guaranteeing that no path escapes the sandbox.
+Before any tool logic executes, arguments are validated. Missing fields or type mismatches return `invalid_arguments`. The `write_file` tool automatically creates any necessary parent directories inside the workspace after checking workspace-relative paths.
 
 ### 3. The Agent Computer (`LocalComputer`)
 The computer is the physical execution boundary. For our local harness:
@@ -86,7 +86,7 @@ The computer is the physical execution boundary. For our local harness:
 - **Defense in Depth: Policy vs. Computer**:
   We enforce two distinct layers:
   - *Capability Policy*: Decides *if* the session is allowed to call `read_file`, `write_file`, or `run_tests`.
-  - *Agent Computer*: Ensures that *even if* a tool runs, it cannot access files outside its root directory or execute disallowed binaries.
+  - *Agent Computer*: Routes file effects through workspace path checks. Executable effects require OS-level containment.
 - **Pre-Authorized Capabilities over Interactive Prompts**:
   Requiring user confirmation on every single file read makes unattended workflows impossible. Pre-authorizing safe capabilities against an isolated sandbox delivers high autonomy with strict safety bounds.
 - **Microsecond Tool Latency vs. Second-Scale Model Latency**:
@@ -182,7 +182,7 @@ This executes all 6 comprehensive security tests:
 ## 8. Conclusion: What We Learned
 
 1. **System prompts are not security**: Telling an LLM *"Do not read files outside /work"* fails under prompt injection. Security must be enforced in code.
-2. **Capability allowlists make autonomy safe**: Pre-approving safe tools against a sandbox removes the need for annoying per-command manual confirmations.
+2. **Capability allowlists constrain requested effects**: Pre-approving safe tools against a sandbox removes the need for annoying per-command manual confirmations.
 3. **The Agent Computer is the last line of defense**: Even if a tool has a bug, the computer's path resolution prevents filesystem escapes.
 4. **Context windows need output quotas**: Bounding tool output protects the model from token exhaustion.
 
@@ -195,3 +195,9 @@ Try these security experiments:
 2. **Zero-Byte Output**: What should the harness do if a command succeeds but produces 0 bytes of stdout and stderr? How does the model know it completed?
 3. **Transcript Growth**: Notice that while individual tool outputs are bounded, our history array keeps growing indefinitely.  
    $\to$ *This leads us to Session 3: State and Context (Durable JSONL, Replay, and Bounded Context Compaction).*
+
+## Redesign checkpoint
+
+Read [process.rs](../src/process.rs), [computer.rs](../src/computer.rs), and [ssh.rs](../src/ssh.rs). Both stdout and stderr are drained concurrently with bounded retained bytes. The local process supervisor uses a dedicated Unix process group and kills the group at a deadline or cancellation. The trusted local exercise shares the host identity, so path checks provide no confinement for arbitrary Rust builds. A pre-provisioned SSH worker receives JSON over stdin and supplies its assigned workspace and OS isolation.
+
+Run `cargo run --locked -- demo 2` and `cargo test --locked --test redesign_test subprocess_deadline_and_output_bound`. Explore a symlink, a large output stream, and a sleeping subprocess. The worker setup and execution flags are in the [README](../README.md).

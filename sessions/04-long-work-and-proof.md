@@ -88,8 +88,8 @@ An automated test runner that grades the harness against 10 real scenarios:
 9. Verified Bug Fix with Evidence Acceptance
 10. Self-Invocation Sub-Agent Delegation
 
-### 5. Self-Invocation (`launch_harness`)
-Delegation is modeled as self-invocation: the harness exposes a `launch_harness` tool that runs a child session with a bounded subtask, separate budget, and scoped permissions, returning the child's verified result back to the parent.
+### 5. Parallel self-invocation
+The controller exposes `spawn`, `status`, `join`, and `cancel`. Each child has its own model, journal, workspace, and reserved budget. Join returns checked artifact contents.
 
 ---
 
@@ -110,8 +110,8 @@ Delegation is modeled as self-invocation: the harness exposes a `launch_harness`
   We do not introduce a complex "Planner Agent" or separate manager thread. Planning is just another direct tool (`update_plan`) that modifies `session.plan`. This keeps the architecture lean and causal.
 - **Verification Gates in the Controller**:
   The controller, not the model, evaluates test results. The model cannot bypass the verification gate with convincing prose.
-- **Synchronous Subagent Invocation**:
-  Rather than spinning up background processes or message queues, `launch_harness` calls a child execution synchronously. The parent waits for the verified artifact.
+- **Recursive worker threads**:
+  Parent and child loops overlap. The parent reserves steps before launching and refunds unused steps on join. Cancellation is cooperative between model calls. The controller joins workers during cleanup.
 
 ---
 
@@ -283,7 +283,7 @@ All 17 tests across the four sessions execute and pass in milliseconds.
 2. **Safe edits require exact target matching**: Line-replacement with uniqueness constraints eliminates accidental file truncation.
 3. **Checklists survive context limits**: A structured plan in session state keeps agents on target through multi-step workflows.
 4. **Benchmarking makes harness engineering systematic**: Having an automated evaluation suite allows you to measure regressions and improvements scientifically.
-5. **Delegation is just self-invocation**: Sub-agents do not require complicated actor frameworks—a bounded child session running the same harness binary suffices.
+5. **Delegation is just self-invocation**: Sub-agents do not require complicated actor frameworks—a bounded child session running the same controller suffices.
 
 ---
 
@@ -294,3 +294,7 @@ Now that you have built the complete modern harness, here are exciting direction
 2. **MCP Tool Bridge**: Create an adapter that reads Model Context Protocol (`mcp_config.json`) and exposes MCP tools into your `ToolRegistry`.
 3. **Containerized Computer**: Swap `LocalComputer` for a `DockerComputer` that spins up a throwaway container for full rootfs isolation.
 4. **Multi-Model Orchestration**: Route planning tasks to high-capacity reasoning models while executing repetitive search-and-replace tools with ultra-low-latency flash models.
+
+## Redesign checkpoint
+
+Run `cargo run --locked -- demo 4`, `cargo run --locked -- eval`, and `cargo run --locked -- limbs`. Scenario 10 checks two real child artifacts and measured overlap. Read [delegation.rs](../src/delegation.rs) for worker ownership and budget accounting. The retained-package fixture checks an immutable full Git revision, verifies a held-out result and denies publication for `morph=false`, with generated-code permission independently inherited. The local fixture is trusted. Live recursive provider cancellation and remote isolation remain infrastructure-dependent.
