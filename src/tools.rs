@@ -67,6 +67,7 @@ pub enum Capability {
     LaunchHarness,
     Context,
     RunGeneratedCode,
+    RunRetained,
 }
 
 /// Metadata specification defining a tool's contract and argument schema.

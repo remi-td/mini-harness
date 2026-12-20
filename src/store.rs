@@ -44,7 +44,7 @@
 
 use crate::types::{Decision, Event, EventKind, RunStatus, Session, Turn};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Domain errors occurring during log persistence, deserialization, or replay.
@@ -132,7 +132,14 @@ impl JsonlStore {
             return Ok(Vec::new());
         }
 
-        let file = File::open(path).map_err(StoreError::Io)?;
+        let mut file = File::open(path).map_err(StoreError::Io)?;
+        if file.metadata().map_err(StoreError::Io)?.len() > 0 {
+            file.seek(SeekFrom::End(-1)).map_err(StoreError::Io)?;
+            let mut last = [0];
+            file.read_exact(&mut last).map_err(StoreError::Io)?;
+            if last[0] != b'\n' { return Err(StoreError::CorruptLog("Unterminated final event".into())); }
+            file.seek(SeekFrom::Start(0)).map_err(StoreError::Io)?;
+        }
         let reader = BufReader::new(file);
         let mut events = Vec::new();
 
@@ -198,6 +205,7 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
         session.authority = first_event.payload.get("authority").filter(|v| !v.is_null()).cloned();
         session.context_steps = serde_json::from_value(first_event.payload["context_steps"].clone()).map_err(StoreError::Serialization)?;
         session.deadline_ms = first_event.payload["deadline_ms"].as_u64();
+        session.model_id = first_event.payload["model_id"].as_str().map(str::to_owned);
     }
     session.events = events.to_vec();
     session.turns.clear();

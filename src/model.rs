@@ -64,6 +64,7 @@ pub struct Completion {
 }
 
 pub trait Model: Send {
+    fn identity(&self) -> String { "custom-model".into() }
     fn complete_bounded(&mut self, messages: &[Message], tools: &[crate::tools::ToolSpec], _timeout: std::time::Duration) -> Result<Completion, ModelError> {
         self.complete_request(messages, tools)
     }
@@ -237,6 +238,7 @@ impl FakeModel {
 }
 
 impl Model for FakeModel {
+    fn identity(&self) -> String { "fake".into() }
     fn child(&mut self, _task: &str) -> Result<Box<dyn Model>, ModelError> {
         self.children.pop_front().map(|m| Box::new(m) as Box<dyn Model>).ok_or(ModelError::ExhaustedOutputs)
     }
@@ -298,6 +300,7 @@ impl OpenRouterModel {
 }
 
 impl Model for OpenRouterModel {
+    fn identity(&self) -> String { format!("openrouter:{}",self.model) }
     fn child(&mut self, _task: &str) -> Result<Box<dyn Model>, ModelError> {
         Ok(Box::new(Self::new(self.api_key.clone(), self.model.clone())))
     }
@@ -377,6 +380,7 @@ impl Model for OpenRouterModel {
 }
 
 impl<T: Model + ?Sized> Model for Box<T> {
+    fn identity(&self) -> String { (**self).identity() }
     fn complete_bounded(&mut self, messages: &[Message], tools: &[crate::tools::ToolSpec], timeout: std::time::Duration) -> Result<Completion, ModelError> {
         (**self).complete_bounded(messages,tools,timeout)
     }

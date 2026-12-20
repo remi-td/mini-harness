@@ -139,13 +139,20 @@ where
             _ => { session.status = RunStatus::Failed; return session.status; }
         }
     }
+    let model_id = model.identity();
+    if session.model_id.as_ref().is_some_and(|saved|saved != &model_id) {
+        session.status = RunStatus::Failed;
+        return session.status;
+    }
+    session.model_id = Some(model_id);
     // Bind a deadline at instantiation. Descendants inherit the same value.
     if session.deadline_ms.is_none() {
         session.deadline_ms = Some(now_ms().saturating_add(120_000));
     }
     // Record initial Task declaration event if fresh session
     if session.events.len() == 1 && session.status == RunStatus::Running {
-        session.events[0].payload = serde_json::json!({"task":session.task,"id":session.id,"budget":session.budget,"acceptance":session.acceptance_criteria,"plan":session.plan,"authority":session.authority,"context_steps":session.context_steps,"deadline_ms":session.deadline_ms});
+        session.events[0].timestamp_ms = now_ms();
+        session.events[0].payload = serde_json::json!({"task":session.task,"id":session.id,"budget":session.budget,"acceptance":session.acceptance_criteria,"plan":session.plan,"authority":session.authority,"context_steps":session.context_steps,"deadline_ms":session.deadline_ms,"model_id":session.model_id});
         if let Some(task_event) = session.events.first() {
             if task_event.kind == EventKind::Task {
                 if let Some(ref mut s) = store {

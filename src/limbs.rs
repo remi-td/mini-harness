@@ -554,7 +554,7 @@ pub fn reuse<M: crate::model::Model>(
     let tool = ToolSpec {
         name: "run".into(),
         description: "Execute the pinned reconciliation package with expected,actual cents.".into(),
-        required_capability: Capability::ReadFile,
+        required_capability: Capability::RunRetained,
         input_schema: json!({"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}}},"required":["args"]}),
     };
     let mut journal = JsonlStore::new(journal_path).map_err(|e| e.to_string())?;

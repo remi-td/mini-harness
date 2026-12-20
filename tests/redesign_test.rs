@@ -117,6 +117,25 @@ fn retained_package_rebuilds_and_frozen_child_cannot_publish() {
     assert_eq!(proof["source_revision"], revision);
     assert_eq!(store.revision().unwrap(), revision);
     assert_eq!(proof["binary_sha256"].as_str().unwrap().len(), 64);
+    let mut model = FakeModel::from_decisions(vec![
+        Decision::final_answer("I claim it is done"),
+        Decision::tool_call("actual", "run", json!({"args":["30,10"]})),
+        Decision::final_answer("Verified"),
+    ]);
+    let journal = dir.path().join("reuse.jsonl");
+    let result = limbs::reuse(&repo, &revision, "30,10", &mut model, &journal).unwrap();
+    assert_eq!(result["stdout"], "-20\n");
+    let session = replay_session(&JsonlStore::read_events(&journal).unwrap()).unwrap();
+    assert_eq!(session.budget.failure_count, 1);
+    let stale = LimbPolicy {
+        revision: "0000000000000000000000000000000000000000".into(),
+        morph: true,
+        generated_code: true,
+    };
+    assert!(store
+        .publish(&stale, dir.path(), &[("10,15", "5")])
+        .unwrap_err()
+        .contains("conflict"));
 }
 
 #[test]

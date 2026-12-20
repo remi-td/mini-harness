@@ -272,6 +272,8 @@ pub struct Session {
     /// Absolute deadline inherited by descendants.
     #[serde(default)]
     pub deadline_ms: Option<u64>,
+    #[serde(default)]
+    pub model_id: Option<String>,
 }
 
 impl Session {
@@ -297,6 +299,7 @@ impl Session {
             context_steps: None,
             authority: None,
             deadline_ms: None,
+            model_id: None,
         }
     }
 
