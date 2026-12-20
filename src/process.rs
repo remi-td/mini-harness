@@ -40,6 +40,11 @@ pub fn execute_with_input(
     cancel: &AtomicBool,
     input: Option<&[u8]>,
 ) -> io::Result<CommandOutput> {
+    if cancel.load(Ordering::Relaxed) || timeout.is_zero() {
+        return Err(io::Error::other(
+            "process cancelled or deadline elapsed before spawn",
+        ));
+    }
     command
         .stdin(if input.is_some() {
             Stdio::piped()

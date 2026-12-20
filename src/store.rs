@@ -212,6 +212,7 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
 
     let mut current_turn: Option<Turn> = None;
     let mut model_pending = false;
+    let mut unresolved_effect = false;
 
     for (index, event) in events.iter().enumerate() {
         if event.id != index as u64 + 1 {
@@ -249,6 +250,7 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                 }
             }
             EventKind::ToolResult => {
+                unresolved_effect |= event.payload["unresolved"].as_bool().unwrap_or(false);
                 let obs = event
                     .payload
                     .get("observation")
@@ -309,6 +311,6 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
     }
 
     // A decision with no recorded result may have changed the environment.
-    if model_pending || current_turn.is_some() || (modern && session.status == RunStatus::Running && session.turns.iter().any(|t| matches!(&t.decision, Decision::Final{..}) || matches!(&t.decision, Decision::ToolCall{name,..} if name=="spawn" || name=="launch_harness"))) { session.status = RunStatus::Failed; }
+    if unresolved_effect || model_pending || current_turn.is_some() || (modern && session.status == RunStatus::Running && session.turns.iter().any(|t| matches!(&t.decision, Decision::Final{..}) || matches!(&t.decision, Decision::ToolCall{name,..} if name=="spawn" || name=="launch_harness"))) { session.status = RunStatus::Failed; }
     Ok(session)
 }

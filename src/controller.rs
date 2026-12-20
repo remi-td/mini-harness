@@ -226,6 +226,11 @@ where
                 // Gate 2: Evidence-based acceptance verification ("Proof over Prose")
                 match verify_final(text) {
                     Ok(()) => {
+                        if cancellation.load(std::sync::atomic::Ordering::Relaxed) || session.deadline_ms.is_some_and(|deadline| now_ms() >= deadline) {
+                            session.status=RunStatus::Failed;
+                            record_event(session,&mut store,EventKind::Status,serde_json::json!({"status":"Failed","reason":"cancelled or deadline expired during verification"}));
+                            return session.status;
+                        }
                         record_event(
                             session,
                             &mut store,
@@ -304,6 +309,7 @@ where
                         "call_id": call_id,
                         "observation": &observation,
                         "is_error": is_error,
+                        "unresolved": unresolved,
                         "budget": session.budget,
                         "plan": session.plan,
                         "context_steps": session.context_steps
