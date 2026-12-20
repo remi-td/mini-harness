@@ -315,3 +315,35 @@ fn compact_file_operations_and_search_enforce_workspace_rules() {
         .contains("outside"));
     assert!(computer.write_file("escape/new", "bad").is_err());
 }
+
+#[test]
+fn ambiguous_effect_stops_without_retry_even_if_terminal_record_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = JsonlStore::new(dir.path().join("remote.jsonl")).unwrap();
+    let mut session = Session::new("remote", "Perform one remote operation", 4);
+    let mut model = FakeModel::from_decisions(vec![
+        Decision::tool_call("c1", "write_file", json!({})),
+        Decision::tool_call("c2", "write_file", json!({})),
+        Decision::final_answer("done"),
+    ]);
+    let mut calls = 0;
+    let status = run_with_store(
+        &mut session,
+        &mut model,
+        &[],
+        &ContextConfig::default(),
+        &mut store,
+        |_, _| {
+            calls += 1;
+            Err("unresolved_effect: lost SSH connection".into())
+        },
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(status, RunStatus::Failed);
+    assert_eq!(
+        replay_session(&session.events[..session.events.len() - 1])
+            .unwrap()
+            .status,
+        RunStatus::Failed
+    );
+}

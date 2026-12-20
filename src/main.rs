@@ -162,6 +162,7 @@ fn main() {
             println!("Running mini-harness benchmark evaluation...");
             let report = run_evaluation();
             report.print_summary();
+            if report.failed_tasks > 0 { std::process::exit(1); }
         }
     }
 }
@@ -237,6 +238,7 @@ fn run_demo_1(live: bool, model_override: Option<String>) {
     println!("\nSession finished with status: {:?} (took {:.2}s)", status, start.elapsed().as_secs_f64());
     println!("Total turns: {}\n\nTrajectory Trace:", session.turns.len());
     print_trajectory(&session.turns);
+    if status != mini_harness::types::RunStatus::Completed { std::process::exit(1); }
     println!("\nSession 1 demo completed successfully!\n");
 }
 
@@ -274,6 +276,7 @@ fn run_demo_2(live: bool, model_override: Option<String>) {
     });
     println!("Session finished with status: {:?} (took {:.2}s)", status, start.elapsed().as_secs_f64());
     print_trajectory(&session.turns);
+    if status != mini_harness::types::RunStatus::Completed { std::process::exit(1); }
     println!("\nSession 2 demo completed successfully!\n");
 }
 
@@ -317,6 +320,7 @@ fn run_demo_3(live: bool, model_override: Option<String>) {
     let replayed = replay_session(&events).unwrap();
     println!("Replayed session task: {}", replayed.task);
     assert_eq!(replayed.turns.len(), session.turns.len());
+    if status != mini_harness::types::RunStatus::Completed { std::process::exit(1); }
     println!("Session 3 demo completed successfully with recorded turns restored!\n");
 }
 
@@ -384,6 +388,7 @@ fn run_demo_4(live: bool, model_override: Option<String>) {
     println!("Turns executed: {}\n\nTurn Trace:", session.turns.len());
     print_trajectory(&session.turns);
     println!("\nFinal File Content: {:?}", computer.read_file("main.py", None, None).unwrap());
+    if status != mini_harness::types::RunStatus::Completed { std::process::exit(1); }
     println!("\nSession 4 demo completed successfully!\n");
 }
 
@@ -468,4 +473,5 @@ fn run_live_task(
     println!("=======================================================\n");
 
     print_trajectory(&session.turns);
+    if status != mini_harness::types::RunStatus::Completed { std::process::exit(1); }
 }
