@@ -107,6 +107,7 @@ impl JsonlStore {
         writeln!(self.writer, "{line}").map_err(StoreError::Io)?;
         // Immediate flush ensures durability before next external action starts
         self.writer.flush().map_err(StoreError::Io)?;
+        self.writer.sync_data().map_err(StoreError::Io)?;
         Ok(())
     }
 
@@ -175,16 +176,29 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
         .ok_or_else(|| StoreError::CorruptLog("Task payload missing 'task' field".to_string()))?
         .to_string();
 
-    let mut session = Session::new("replayed-session", task, 10);
+    let modern = first_event.payload.get("id").is_some();
+    let id = first_event.payload["id"].as_str().unwrap_or("replayed-session");
+    let mut session = Session::new(id, task, 10);
+    if modern {
+        session.budget = serde_json::from_value(first_event.payload["budget"].clone()).map_err(StoreError::Serialization)?;
+        session.acceptance_criteria = serde_json::from_value(first_event.payload["acceptance"].clone()).map_err(StoreError::Serialization)?;
+        session.plan = serde_json::from_value(first_event.payload["plan"].clone()).map_err(StoreError::Serialization)?;
+    }
     session.events = events.to_vec();
     session.turns.clear();
 
     let mut current_turn: Option<Turn> = None;
 
-    for event in events {
+    for (index, event) in events.iter().enumerate() {
+        if event.id != index as u64 + 1 {
+            return Err(StoreError::CorruptLog("Nonsequential event IDs".into()));
+        }
         match event.kind {
             EventKind::Task | EventKind::Usage => {}
             EventKind::ModelDecision => {
+                if current_turn.is_some() {
+                    return Err(StoreError::CorruptLog("Unresolved earlier decision".into()));
+                }
                 let decision: Decision = serde_json::from_value(event.payload.clone())
                     .map_err(StoreError::Serialization)?;
 
@@ -199,7 +213,7 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                 };
                 if is_final {
                     session.turns.push(turn);
-                    session.status = RunStatus::Completed;
+                    if !modern { session.status = RunStatus::Completed; }
                 } else {
                     current_turn = Some(turn);
                 }
@@ -224,6 +238,11 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
 
                 // Attach observation to the pending turn and commit it to session turns
                 if let Some(mut turn) = current_turn.take() {
+                    if let Decision::ToolCall { call_id, .. } = &turn.decision {
+                        if event.payload["call_id"].as_str() != Some(call_id) {
+                            return Err(StoreError::CorruptLog("Mismatched call ID".into()));
+                        }
+                    }
                     turn.observation = Some(obs);
                     session.turns.push(turn);
                 }
@@ -244,5 +263,7 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
         }
     }
 
+    // A decision with no recorded result may have changed the environment.
+    if current_turn.is_some() { session.status = RunStatus::Failed; }
     Ok(session)
 }

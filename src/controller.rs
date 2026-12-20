@@ -41,7 +41,7 @@ fn record_event(
     store: &mut Option<&mut JsonlStore>,
     kind: EventKind,
     payload: serde_json::Value,
-) {
+) -> bool {
     let event = Event {
         id: session.events.len() as u64 + 1,
         timestamp_ms: now_ms(),
@@ -49,9 +49,10 @@ fn record_event(
         payload,
     };
     if let Some(s) = store {
-        let _ = s.append(&event);
+        if s.append(&event).is_err() { session.status = RunStatus::Failed; return false; }
     }
     session.events.push(event);
+    true
 }
 
 /// Records a model error as both a ToolResult event and a synthetic error turn.
@@ -64,6 +65,8 @@ fn record_error_turn(
     err_payload: serde_json::Value,
 ) {
     session.budget.record_failure();
+    let decision = Decision::tool_call(format!("err-{step}"), name, err_payload);
+    if !record_event(session, store, EventKind::ModelDecision, serde_json::to_value(&decision).expect("serializable decision")) { return; }
     record_event(
         session,
         store,
@@ -76,7 +79,7 @@ fn record_error_turn(
     );
     session.turns.push(Turn {
         step,
-        decision: Decision::tool_call(format!("err-{step}"), name, err_payload),
+        decision,
         observation: Some(observation),
     });
 }
@@ -99,11 +102,12 @@ where
     V: FnMut(&str) -> Result<(), String>,
 {
     // Record initial Task declaration event if fresh session
-    if session.turns.is_empty() && !session.events.is_empty() {
+    if session.events.len() == 1 && session.status == RunStatus::Running {
+        session.events[0].payload = serde_json::json!({"task":session.task,"id":session.id,"budget":session.budget,"acceptance":session.acceptance_criteria,"plan":session.plan});
         if let Some(task_event) = session.events.first() {
             if task_event.kind == EventKind::Task {
                 if let Some(ref mut s) = store {
-                    let _ = s.append(task_event);
+                    if s.append(task_event).is_err() { session.status = RunStatus::Failed; return session.status; }
                 }
             }
         }
@@ -134,6 +138,7 @@ where
         });
         let model_duration = model_start.elapsed();
 
+        if session.status != RunStatus::Running { return session.status; }
         session.budget.increment_step();
         let step = session.budget.current_step;
 
@@ -160,7 +165,11 @@ where
                             decision: dec.clone(),
                             observation: None,
                         });
-                        session.status = RunStatus::Completed;
+                        if session.status == RunStatus::Running {
+                            if record_event(session, &mut store, EventKind::Final, serde_json::json!({"text": text})) {
+                                session.status = RunStatus::Completed;
+                            }
+                        }
                         return session.status;
                     }
                     Err(failure_reason) => {
@@ -186,12 +195,14 @@ where
                         model_duration.as_secs_f64()
                     );
                 }
-                record_event(
+                if !record_event(
                     session,
                     &mut store,
                     EventKind::ModelDecision,
                     serde_json::to_value(dec).expect("Decision is always serializable"),
-                );
+                ) { return session.status; }
+                if !record_event(session, &mut store, EventKind::ToolCall,
+                    serde_json::json!({"call_id":call_id})) { return session.status; }
 
                 let tool_start = std::time::Instant::now();
                 let (observation, is_error) = match execute_tool(name, arguments) {
@@ -251,6 +262,7 @@ where
             }
             Err(ModelError::Configuration(_) | ModelError::ExhaustedOutputs) => {
                 session.status = RunStatus::Failed;
+                record_event(session, &mut store, EventKind::Status, serde_json::json!({"status":"Failed"}));
                 return session.status;
             }
         }
