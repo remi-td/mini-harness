@@ -30,6 +30,7 @@ pub enum Capability {
     Context,
     RunGeneratedCode,
     RunRetained,
+    Publish,
 }
 
 /// Metadata specification defining a tool's contract and argument schema.

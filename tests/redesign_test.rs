@@ -95,7 +95,7 @@ fn retained_package_rebuilds_and_frozen_child_cannot_publish() {
     let dir = tempfile::tempdir().unwrap();
     limbs::demo_at(dir.path()).unwrap();
     let repo = dir.path().join("limbs");
-    let mut store = LimbStore::open(&repo).unwrap();
+    let store = LimbStore::open(&repo).unwrap();
     let revision = store.revision().unwrap();
     let frozen = LimbPolicy { revision: revision.clone(), morph: false, generated_code: false };
     let child = frozen.child(true, true);

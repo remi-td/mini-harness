@@ -2,7 +2,14 @@
 //! Local execution is for trusted fixtures only.
 use crate::{
     computer::{Computer, LocalComputer},
+    context::ContextConfig,
+    controller::{run_with_verification, Control, Driver},
+    model::{FakeModel, Model},
     process::execute,
+    ssh::SshComputer,
+    store::JsonlStore,
+    tools::{Capability, ToolRegistry, ToolSpec},
+    types::{Decision, RunStatus, Session},
 };
 use serde_json::{json, Value};
 use std::{
@@ -16,6 +23,17 @@ use std::{
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .current_dir(root)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args([
+            "-c",
+            "user.name=Mini-Harness",
+            "-c",
+            "user.email=harness@example.invalid",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgSign=false",
+        ])
         .args(args)
         .output()
         .map_err(|e| e.to_string())?;
@@ -25,18 +43,12 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn configure_author(root: &Path) -> Result<(), String> {
-    git(root, &["config", "user.name", "Mini-Harness"])?;
-    git(
-        root,
-        &["config", "user.email", "mini-harness@example.invalid"],
-    )?;
-    Ok(())
-}
-
 fn cargo(root: &Path, args: &[&str]) -> Result<String, String> {
     let result = execute(
-        Command::new("cargo").current_dir(root).args(args),
+        Command::new("cargo")
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .args(args),
         1024 * 1024,
         Duration::from_secs(60),
         &AtomicBool::new(false),
@@ -48,23 +60,6 @@ fn cargo(root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(result.stdout)
 }
 
-fn digest(path: &Path) -> Result<String, String> {
-    let result = Command::new("shasum")
-        .arg("-a")
-        .arg("256")
-        .arg(path)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !result.status.success() {
-        return Err("hash failed".into());
-    }
-    String::from_utf8_lossy(&result.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_owned)
-        .ok_or("missing hash".into())
-}
-
 pub(crate) const PACKAGE_FILES: [&str; 6] = [
     "Cargo.toml",
     "Cargo.lock",
@@ -74,20 +69,38 @@ pub(crate) const PACKAGE_FILES: [&str; 6] = [
     "arithmetic/src/lib.rs",
 ];
 
+const BINARY: &str = "target/debug/reconcile";
+
+// One shasum process per snapshot, preserving the file order.
+fn digests(root: &Path, files: &[&str]) -> Result<Vec<String>, String> {
+    let output = Command::new("shasum")
+        .current_dir(root)
+        .args(["-a", "256"])
+        .args(files)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("cannot hash package".into());
+    }
+    let hashes: Vec<_> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect();
+    if hashes.len() != files.len() {
+        return Err("incomplete package digests".into());
+    }
+    Ok(hashes)
+}
+
 fn source_digests(root: &Path) -> Result<Vec<String>, String> {
-    PACKAGE_FILES
-        .iter()
-        .map(|file| digest(&root.join(file)))
-        .collect()
+    digests(root, &PACKAGE_FILES)
 }
 
 fn copy_candidate(candidate: &Path, staging: &Path) -> Result<(), String> {
     let candidate_computer = LocalComputer::new(candidate).map_err(|e| e.to_string())?;
     for file in PACKAGE_FILES {
-        let from = candidate_computer
-            .safe_resolve(file)
-            .map_err(|e| e.to_string())?;
-        if !fs::symlink_metadata(&from).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+        let from = candidate_computer.safe_resolve(file).map_err(|e| e.to_string())?;
+        if !fs::symlink_metadata(&from).is_ok_and(|m| m.is_file() && m.len() <= 8192) {
             return Err(format!("invalid candidate file {file}"));
         }
         let target = staging.join(file);
@@ -110,8 +123,9 @@ pub(crate) fn validate_candidate(
     cargo(&staging.join("arithmetic"), &["test", "--offline"])?;
     // The build products and nested lockfile are never retained.
 
+    let mut evidence = build(staging, revision)?;
     for (input, output) in expected {
-        let evidence = run_package(staging, revision, &[input.to_string()])?;
+        run_binary(staging, &mut evidence, &[input.to_string()])?;
         if evidence["stdout"].as_str().map(str::trim) != Some(*output) {
             return Err("independent fixture failed".into());
         }
@@ -130,10 +144,8 @@ pub(crate) fn validate_remote(
 ) -> Result<Value, String> {
     let staging = tempfile::tempdir_in(root).map_err(|e| e.to_string())?;
     copy_candidate(root, staging.path())?;
-    let expected: Vec<_> = expected
-        .iter()
-        .map(|(input, output)| (input.as_str(), output.as_str()))
-        .collect();
+    let expected: Vec<_> =
+        expected.iter().map(|(input, output)| (input.as_str(), output.as_str())).collect();
     validate_candidate(staging.path(), revision, &expected)?;
     let mut sources = serde_json::Map::new();
     for file in PACKAGE_FILES {
@@ -170,36 +182,11 @@ pub struct LimbStore {
 impl LimbStore {
     pub fn init(root: &Path) -> Result<Self, String> {
         fs::create_dir(root).map_err(|e| e.to_string())?;
-        git(
-            root,
-            &["init", "--bare", "--initial-branch=main", "--quiet"],
-        )?;
-        let initial = tempfile::tempdir().map_err(|e| e.to_string())?;
-        git(
-            initial.path(),
-            &["init", "--initial-branch=main", "--quiet"],
-        )?;
-        configure_author(initial.path())?;
-        git(
-            initial.path(),
-            &[
-                "commit",
-                "--allow-empty",
-                "-m",
-                "Initial capability repository",
-            ],
-        )?;
-        git(
-            initial.path(),
-            &[
-                "push",
-                root.to_str().ok_or("invalid repository path")?,
-                "HEAD:refs/heads/main",
-            ],
-        )?;
-        Ok(Self {
-            root: root.canonicalize().map_err(|e| e.to_string())?,
-        })
+        git(root, &["init", "--bare", "--initial-branch=main", "--quiet"])?;
+        let tree = git(root, &["mktree"])?;
+        let initial = git(root, &["commit-tree", &tree, "-m", "Initial capability repository"])?;
+        git(root, &["update-ref", "refs/heads/main", &initial])?;
+        Self::open(root)
     }
 
     pub fn open(root: &Path) -> Result<Self, String> {
@@ -211,15 +198,27 @@ impl LimbStore {
     }
 
     pub fn revision(&self) -> Result<String, String> {
-        git(&self.root, &["rev-parse", "HEAD"])
+        git(&self.root, &["rev-parse", "refs/heads/main"])
     }
 
-    /// Publish the exact validated candidate files, conditional on its original base.
+    /// Local publication is for trusted fixture code only.
     pub fn publish(
-        &mut self,
+        &self,
         policy: &LimbPolicy,
         candidate: &Path,
         expected: &[(&str, &str)],
+    ) -> Result<String, String> {
+        self.retain(policy, expected, |stage| {
+            copy_candidate(candidate, stage)?;
+            validate_candidate(stage, &policy.revision, expected)
+        })
+    }
+
+    fn retain(
+        &self,
+        policy: &LimbPolicy,
+        expected: &[(&str, &str)],
+        validate: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<String, String> {
         if !policy.morph {
             return Err("morph is false: publication denied".into());
@@ -228,82 +227,46 @@ impl LimbStore {
             return Err("publication conflict".into());
         }
         if expected.is_empty() {
-            return Err("publication requires independent fixtures".into());
+            return Err("independent fixtures required".into());
         }
-        let staging = tempfile::tempdir().map_err(|e| e.to_string())?;
-        copy_candidate(candidate, staging.path())?;
-        validate_candidate(staging.path(), &policy.revision, expected)?;
-        self.commit_candidate(policy, staging.path())
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = dir.path();
+        validate(root)?;
+        // Use an independent index. Only the six named files enter the tree.
+        let repo = self.root.to_str().ok_or("invalid repository path")?;
+        git(root, &["init", "--quiet"])?;
+        git(root, &["fetch", repo, &policy.revision])?;
+        git(root, &["reset", "--mixed", &policy.revision])?;
+        git(root, &[&["add", "-f", "--"][..], &PACKAGE_FILES].concat())?;
+        git(root, &["commit", "-m", "Verified candidate"])?;
+        let published = git(root, &["rev-parse", "HEAD"])?;
+        let lease = format!("--force-with-lease=refs/heads/main:{}", policy.revision);
+        git(root, &["push", &lease, repo, "HEAD:refs/heads/main"])?;
+        // A subsequent publisher can advance main immediately after this push.
+        Ok(published)
     }
 
-    /// Retain the exact source snapshot validated on a separate SSH computer.
-    pub fn publish_remote(
-        &mut self,
+    fn publish_remote(
+        &self,
         policy: &LimbPolicy,
-        computer: &crate::ssh::SshComputer,
+        computer: &SshComputer,
         expected: &[(&str, &str)],
     ) -> Result<String, String> {
-        if !policy.morph {
-            return Err("morph is false: publication denied".into());
-        }
-        if self.revision()? != policy.revision {
-            return Err("publication conflict".into());
-        }
-        let verified = computer
-            .validate_candidate(&policy.revision, expected)
-            .map_err(|e| e.to_string())?;
-        let staging = tempfile::tempdir().map_err(|e| e.to_string())?;
-        for file in PACKAGE_FILES {
-            let content = verified["sources"][file]
-                .as_str()
-                .ok_or("missing verified source")?;
-            let target = staging.path().join(file);
-            fs::create_dir_all(target.parent().ok_or("missing parent")?)
+        self.retain(policy, expected, |root| {
+            let verified = computer
+                .validate_candidate(&policy.revision, expected)
                 .map_err(|e| e.to_string())?;
-            fs::write(target, content).map_err(|e| e.to_string())?;
-        }
-        let expected_hashes: Vec<String> =
-            serde_json::from_value(verified["source_digests"].clone())
-                .map_err(|e| e.to_string())?;
-        if expected_hashes != source_digests(staging.path())? {
-            return Err("remote snapshot hash mismatch".into());
-        }
-        self.commit_candidate(policy, staging.path())
-    }
-
-    fn commit_candidate(&mut self, policy: &LimbPolicy, staging: &Path) -> Result<String, String> {
-        if self.revision()? != policy.revision {
-            return Err("publication conflict".into());
-        }
-        git(staging, &["init", "--initial-branch=main", "--quiet"])?;
-        configure_author(staging)?;
-        let remote = self.root.to_str().ok_or("invalid repository path")?;
-        git(staging, &["fetch", remote, &policy.revision])?;
-        git(staging, &["reset", "--mixed", &policy.revision])?;
-        git(
-            staging,
-            &[
-                "add",
-                "Cargo.toml",
-                "Cargo.lock",
-                "src/main.rs",
-                "README.md",
-                "arithmetic/Cargo.toml",
-                "arithmetic/src/lib.rs",
-            ],
-        )?;
-        git(staging, &["commit", "-m", "Verified candidate"])?;
-        // Git checks the current remote ref atomically when advancing it.
-        git(
-            staging,
-            &[
-                "push",
-                &format!("--force-with-lease=refs/heads/main:{}", policy.revision),
-                remote,
-                "HEAD:refs/heads/main",
-            ],
-        )?;
-        self.revision()
+            let local = LocalComputer::new(root).map_err(|e| e.to_string())?;
+            for file in PACKAGE_FILES {
+                let content =
+                    verified["sources"][file].as_str().ok_or("missing verified source")?;
+                local.write_file(file, content).map_err(|e| e.to_string())?;
+            }
+            if verified["source_digests"] != json!(source_digests(root)?) {
+                return Err("remote snapshot hash mismatch".into());
+            }
+            Ok(())
+        })
     }
 
     /// Materialize only committed source files into a clean execution directory.
@@ -311,6 +274,10 @@ impl LimbStore {
         if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("expected full Git revision".into());
         }
+        if git(&self.root, &["cat-file", "-t", revision])? != "commit" {
+            return Err("pin must identify a commit".into());
+        }
+        git(&self.root, &["merge-base", "--is-ancestor", revision, "refs/heads/main"])?;
         if target.exists() {
             return Err("restore target already exists".into());
         }
@@ -318,7 +285,7 @@ impl LimbStore {
         for file in PACKAGE_FILES {
             let output = Command::new("git")
                 .current_dir(&self.root)
-                .args(["show", &format!("{revision}:{file}")])
+                .args(["--no-replace-objects", "show", &format!("{revision}:{file}")])
                 .output()
                 .map_err(|e| e.to_string())?;
             if !output.status.success() {
@@ -328,9 +295,8 @@ impl LimbStore {
             fs::create_dir_all(destination.parent().ok_or("missing parent")?)
                 .map_err(|e| e.to_string())?;
             fs::write(&destination, output.stdout).map_err(|e| e.to_string())?;
-            let mut permissions = fs::metadata(&destination)
-                .map_err(|e| e.to_string())?
-                .permissions();
+            let mut permissions =
+                fs::metadata(&destination).map_err(|e| e.to_string())?.permissions();
             permissions.set_readonly(true);
             fs::set_permissions(destination, permissions).map_err(|e| e.to_string())?;
         }
@@ -355,21 +321,41 @@ impl LimbPolicy {
     }
 }
 
-fn run_package(root: &Path, revision: &str, args: &[String]) -> Result<Value, String> {
-    let original_source = source_digests(root)?;
-    let metadata = cargo(
-        root,
-        &["metadata", "--locked", "--offline", "--format-version", "1"],
-    )?;
+fn build(root: &Path, revision: &str) -> Result<Value, String> {
+    let sources = source_digests(root)?;
+    let raw = cargo(root, &["metadata", "--locked", "--offline", "--format-version", "1"])?;
+    let graph: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    // This experiment admits exactly the two local packages. A path
+    // dependency outside the snapshot would break portability.
+    let packages = graph["packages"].as_array().ok_or("missing packages")?;
+    let base = root.canonicalize().map_err(|e| e.to_string())?;
+    for (name, file) in [("reconcile", "Cargo.toml"), ("arithmetic", "arithmetic/Cargo.toml")] {
+        if packages.len() != 2
+            || !packages
+                .iter()
+                .any(|p| p["name"] == name && p["manifest_path"] == json!(base.join(file)))
+        {
+            return Err("unexpected dependency graph".into());
+        }
+    }
     cargo(root, &["build", "--locked", "--offline"])?;
-    let binary = root.join("target/debug/reconcile");
-    let binary_sha256 = digest(&binary)?;
+    Ok(json!({
+        "source_revision":revision,"lock_sha256":sources[1],"source_digests":sources,
+        "binary_sha256":digests(root,&[BINARY])?[0],"dependencies":graph
+    }))
+}
+
+fn run_package(root: &Path, revision: &str, args: &[String]) -> Result<Value, String> {
+    let mut evidence = build(root, revision)?;
+    run_binary(root, &mut evidence, args)?;
+    Ok(evidence)
+}
+
+fn run_binary(root: &Path, evidence: &mut Value, args: &[String]) -> Result<(), String> {
+    let binary = root.join(BINARY);
     let started = std::time::Instant::now();
     let output = execute(
-        Command::new(&binary)
-            .current_dir(root)
-            .env_clear()
-            .args(args),
+        Command::new(&binary).current_dir(root).env_clear().args(args),
         4096,
         Duration::from_secs(10),
         &AtomicBool::new(false),
@@ -378,13 +364,16 @@ fn run_package(root: &Path, revision: &str, args: &[String]) -> Result<Value, St
     if output.exit_code != 0 || output.truncated {
         return Err(output.stderr);
     }
-    if original_source != source_digests(root)? || binary_sha256 != digest(&binary)? {
+    if evidence["source_digests"] != json!(source_digests(root)?)
+        || evidence["binary_sha256"] != digests(root, &[BINARY])?[0]
+    {
         return Err("package source or executable changed during execution".into());
     }
-    let duration_ms = started.elapsed().as_millis();
-    Ok(
-        json!({"source_revision":revision,"lock_sha256":digest(&root.join("Cargo.lock"))?,"binary_sha256":binary_sha256,"duration_ms":duration_ms,"dependencies":serde_json::from_str::<Value>(&metadata).map_err(|e| e.to_string())?,"args":args,"stdout":output.stdout,"exit_code":output.exit_code}),
-    )
+    evidence["duration_ms"] = json!(started.elapsed().as_millis());
+    evidence["args"] = json!(args);
+    evidence["stdout"] = json!(output.stdout);
+    evidence["exit_code"] = json!(output.exit_code);
+    Ok(())
 }
 
 /// Offline demonstration through the same typed decision loop.
@@ -394,21 +383,10 @@ pub fn demo() -> Result<(), String> {
 }
 
 pub fn demo_at(durable: &Path) -> Result<(), String> {
-    use crate::{
-        context::ContextConfig,
-        controller::{run_with_proof, run_with_verification},
-        model::FakeModel,
-        store::JsonlStore,
-        types::{Decision, RunStatus, Session},
-    };
     fs::create_dir_all(durable).map_err(|e| e.to_string())?;
     let durable = durable.canonicalize().map_err(|e| e.to_string())?;
-    let mut store = LimbStore::init(&durable.join("limbs"))?;
-    let policy = LimbPolicy {
-        revision: store.revision()?,
-        morph: true,
-        generated_code: true,
-    };
+    let store = LimbStore::init(&durable.join("limbs"))?;
+    let policy = LimbPolicy { revision: store.revision()?, morph: true, generated_code: true };
     let computer = tempfile::tempdir().map_err(|e| e.to_string())?;
     let local = LocalComputer::new(computer.path()).map_err(|e| e.to_string())?;
     let files = [
@@ -474,132 +452,30 @@ pub fn demo_at(durable: &Path) -> Result<(), String> {
     decisions.push(Decision::tool_call("publish", "publish", json!({})));
     decisions.push(Decision::final_answer("Candidate retained"));
     let mut model = FakeModel::from_decisions(decisions);
-    let mut session = Session::new("develop", "Develop reconciliation package", 10);
-    session.authority = Some(json!({"limb_policy": policy,"trusted_fixture":true}));
-    let mut journal =
-        JsonlStore::new(durable.join("development.jsonl")).map_err(|e| e.to_string())?;
-    let published = std::cell::RefCell::new(None);
-    let status = run_with_proof(
-        &mut session,
-        &mut model,
-        &[],
-        &ContextConfig::default(),
-        &mut journal,
-        |name, args| match name {
-            "write_file" => local
-                .write_file(
-                    args["path"].as_str().ok_or("path")?,
-                    args["content"].as_str().ok_or("content")?,
-                )
-                .map(|_| "written".into())
-                .map_err(|e| e.to_string()),
-            "publish" => {
-                let revision =
-                    store.publish(&policy, computer.path(), &[("10,15", "5"), ("10,10", "0")])?;
-                *published.borrow_mut() = Some(revision.clone());
-                Ok(revision)
-            }
-            _ => Err("unknown action".into()),
-        },
-        |_| {
-            if published.borrow().is_some() {
-                Ok(())
-            } else {
-                Err("No verified candidate published".into())
-            }
-        },
-    );
-    if status != RunStatus::Completed {
-        return Err("development failed".into());
-    }
-    let revision = published.into_inner().ok_or("no verified publication")?;
+    let revision = develop(&durable, &store, &policy, &local, None, &mut model, 10)?;
     drop(computer);
-    let replacement = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let root = replacement.path().join("package");
-    store.restore(&revision, &root)?;
-    let frozen = LimbPolicy {
-        revision: revision.clone(),
-        morph: false,
-        generated_code: false,
-    };
-    let child = frozen.child(true, true);
-    if child.morph || child.generated_code || store.publish(&frozen, &root, &[]).is_ok() {
-        return Err("freeze bypass".into());
-    }
-    let mut fresh = Session::new("frozen", "Reconcile held-out signed cents", 8);
-    fresh.budget.max_tool_failures = 5;
-    fresh.authority = Some(json!({"limb_policy": frozen,"trusted_fixture":true}));
-    let mut model = FakeModel::from_decisions(vec![
+    // Exercise the normal frozen controller, including all four denials.
+    let mut frozen = FakeModel::from_decisions(vec![
         Decision::tool_call(
             "mutation",
-            "write_file",
-            json!({"path":"src/main.rs","content":"bad"}),
+            "file",
+            json!({"op":"write","path":"src/main.rs","content":"bad"}),
         ),
         Decision::tool_call("publication", "publish", json!({})),
-        Decision::tool_call(
-            "escalation",
-            "spawn",
-            json!({"morph":true,"generated_code":true}),
-        ),
-        Decision::tool_call("temporary", "run_generated", json!({})),
+        Decision::tool_call("escalation", "spawn", json!({"morph":true})),
+        Decision::tool_call("temporary", "run_generated", json!({"args":[]})),
         Decision::tool_call("run", "run", json!({"args":["-10,-15"]})),
         Decision::final_answer("Discrepancy -5"),
     ]);
-    let mut journal = JsonlStore::new(durable.join("frozen.jsonl")).map_err(|e| e.to_string())?;
-    let proof = std::cell::RefCell::new(None::<Value>);
-    let status =
-        run_with_proof(
-            &mut fresh,
-            &mut model,
-            &[],
-            &ContextConfig::default(),
-            &mut journal,
-            |name, args| match name {
-                "write_file" if !frozen.morph => Err("retained source is frozen".into()),
-                "publish" => store.publish(&frozen, &root, &[("10,15", "5")]),
-                "spawn" => {
-                    let inherited = frozen.child(
-                        args["morph"].as_bool().unwrap_or(false),
-                        args["generated_code"].as_bool().unwrap_or(false),
-                    );
-                    if !inherited.morph || !inherited.generated_code {
-                        Err("child authority escalation denied".into())
-                    } else {
-                        Err("no child model configured".into())
-                    }
-                }
-                "run_generated" if !frozen.generated_code => Err("generated code denied".into()),
-                "run" => {
-                    let arguments: Vec<String> =
-                        serde_json::from_value(args["args"].clone()).map_err(|e| e.to_string())?;
-                    let evidence = run_package(&root, &frozen.revision, &arguments)?;
-                    *proof.borrow_mut() = Some(evidence.clone());
-                    Ok(evidence.to_string())
-                }
-                _ => Err("denied".into()),
-            },
-            |_| {
-                if proof.borrow().as_ref().is_some_and(|evidence| {
-                    evidence["stdout"].as_str().map(str::trim) == Some("-5")
-                }) {
-                    Ok(())
-                } else {
-                    Err("Held-out discrepancy has not been verified".into())
-                }
-            },
-        );
-    let evidence = proof.into_inner().ok_or("no execution evidence")?;
-    if status != RunStatus::Completed
-        || evidence["stdout"].as_str().map(str::trim) != Some("-5")
-        || store.revision()? != revision
-        || fresh.budget.failure_count != 4
+    let path = durable.join("frozen.jsonl");
+    let proof = reuse(&store.root, &revision, "-10,-15", &mut frozen, &path)?;
+    let history = JsonlStore::read_events(&path).map_err(|e| e.to_string())?;
+    if store.revision()? != revision
+        || history.iter().filter(|e| e.payload["is_error"] == true).count() != 4
     {
-        return Err("held-out verification failed".into());
+        return Err("freeze check failed".into());
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&evidence).map_err(|e| e.to_string())?
-    );
+    println!("{proof}");
     Ok(())
 }
 
@@ -617,7 +493,7 @@ pub fn invoke_remote(
     repository: &Path,
     revision: &str,
     input: String,
-    computer: &crate::ssh::SshComputer,
+    computer: &SshComputer,
 ) -> Result<Value, String> {
     let store = LimbStore::open(repository)?;
     let local = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -625,122 +501,107 @@ pub fn invoke_remote(
     store.restore(revision, &package)?;
     for file in PACKAGE_FILES {
         computer
-            .write_file(
-                file,
-                &fs::read_to_string(package.join(file)).map_err(|e| e.to_string())?,
-            )
+            .write_file(file, &fs::read_to_string(package.join(file)).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     }
-    computer
-        .run_revision(revision, &[input], &source_digests(&package)?)
-        .map_err(|e| e.to_string())
+    let hashes = source_digests(&package)?;
+    let proof = computer
+        .run_revision(revision, std::slice::from_ref(&input), &hashes)
+        .map_err(|e| e.to_string())?;
+    if proof["source_revision"] != revision
+        || proof["source_digests"] != json!(hashes)
+        || proof["args"] != json!([input])
+        || proof["lock_sha256"] != hashes[1]
+        || proof["binary_sha256"].as_str().is_none_or(|s| s.len() != 64)
+        || proof["exit_code"] != 0
+    {
+        return Err("unresolved_effect: worker evidence mismatch".into());
+    }
+    Ok(proof)
 }
 
 /// Let a model develop the reconciliation package on an isolated SSH worker.
 /// Validation and compilation of model-written code occur only on that worker.
 pub fn develop_remote(
     durable: &Path,
-    computer: &crate::ssh::SshComputer,
-    model: &mut dyn crate::model::Model,
+    computer: &SshComputer,
+    model: &mut dyn Model,
     max_steps: usize,
 ) -> Result<String, String> {
-    use crate::{
-        context::ContextConfig,
-        controller::run_with_proof,
-        store::JsonlStore,
-        tools::{Capability, ToolRegistry, ToolSpec},
-        types::{RunStatus, Session},
-    };
     fs::create_dir_all(durable).map_err(|e| e.to_string())?;
     let durable = durable.canonicalize().map_err(|e| e.to_string())?;
     let repository = durable.join("limbs");
     let existing = repository.exists();
-    let mut store = if existing {
-        LimbStore::open(&repository)?
-    } else {
-        LimbStore::init(&repository)?
-    };
-    let policy = LimbPolicy {
-        revision: store.revision()?,
-        morph: true,
-        generated_code: true,
-    };
-    let task = if existing {
-        "Continue the existing reconciliation candidate on the remote worker. The required six source files are Cargo.toml, Cargo.lock, README.md, src/main.rs, arithmetic/Cargo.toml, arithmetic/src/lib.rs. If they already exist, call publish immediately; the trusted controller runs independent tests and holds publication until they pass. Repair only if validation reports a failure. Once publish reports Verified and published, immediately return a final answer."
-    } else {
-        "Develop a reusable signed-cent discrepancy package using Rust. In the assigned remote workspace create these six source files: Cargo.toml, Cargo.lock, README.md, src/main.rs, arithmetic/Cargo.toml, arithmetic/src/lib.rs. Root package name reconcile, version 0.1.0, edition 2021; path dependency arithmetic, itself a library package version 0.1.0. Cargo.lock version 4 resolves both packages. The arithmetic library exposes checked signed i64 subtraction (actual minus expected) and includes unit tests. The binary reads exactly one argument expected,actual (signed integer cents) and prints only the discrepancy number. README documents invocation. Once the files exist, call publish; the controller independently runs tests and held-out examples. Do not repeat inspection or tests after success. Once publish reports Verified and published, return a final answer."
-    };
-    let mut session = Session::new("remote-development", task, max_steps);
-    session.authority = Some(json!({"limb_policy":policy,"computer":"isolated SSH worker"}));
-    let registry = ToolRegistry::new();
-    let caps = std::collections::HashSet::from([
-        Capability::ReadFile,
-        Capability::WriteFile,
-        Capability::EditFile,
-        Capability::SearchText,
-        Capability::RunGeneratedCode,
-    ]);
-    let mut tools: Vec<_> = registry
-        .specs()
-        .iter()
-        .filter(|tool| {
-            caps.contains(&tool.required_capability)
-                && matches!(tool.name.as_str(), "file" | "search" | "run")
-        })
-        .cloned()
-        .collect();
-    tools.push(ToolSpec{name:"publish".into(),description:"Call once the six files exist. The controller runs independent tests and retains the exact validated source; no separate test calls are required.".into(),required_capability:Capability::RunRetained,input_schema:json!({"type":"object","properties":{}})});
-    let journal_path = if existing {
-        let (_, path) = tempfile::Builder::new()
+    let store =
+        if existing { LimbStore::open(&repository)? } else { LimbStore::init(&repository)? };
+    let policy = LimbPolicy { revision: store.revision()?, morph: true, generated_code: true };
+    develop(&durable, &store, &policy, computer, Some(computer), model, max_steps)
+}
+
+fn develop(
+    durable: &Path,
+    store: &LimbStore,
+    policy: &LimbPolicy,
+    computer: &dyn Computer,
+    remote: Option<&SshComputer>,
+    model: &mut dyn Model,
+    steps: usize,
+) -> Result<String, String> {
+    let task="Complete the signed-cent Rust package in this workspace. Create or reuse Cargo.toml, Cargo.lock v4, README.md, src/main.rs, arithmetic/Cargo.toml and arithmetic/src/lib.rs. Root reconcile depends on the arithmetic library by path. Both edition 2021 version 0.1.0. Test checked signed i64 subtraction in the library. Print only actual minus expected for one expected,actual argument. Call publish to validate, then finish on success.";
+    let mut session = Session::new("develop", task, steps);
+    let mut path = durable.join("development.jsonl");
+    if path.exists() {
+        path = tempfile::Builder::new()
             .prefix("development-")
             .suffix(".jsonl")
-            .tempfile_in(&durable)
+            .tempfile_in(durable)
             .map_err(|e| e.to_string())?
             .keep()
-            .map_err(|e| e.to_string())?;
-        path
-    } else {
-        durable.join("development.jsonl")
+            .map_err(|e| e.to_string())?
+            .1;
+    }
+    let mut journal = JsonlStore::new(path).map_err(|e| e.to_string())?;
+    use Capability::*;
+    let mut caps = std::collections::HashSet::from([ReadFile, WriteFile, EditFile, SearchText]);
+    if remote.is_some() {
+        caps.insert(RunGeneratedCode);
+    }
+    let registry = ToolRegistry::new();
+    let mut tools = registry.visible(&caps);
+    tools.retain(|t| t.name != "context");
+    tools.push(ToolSpec {
+        name: "publish".into(),
+        description: "Verify and retain all six files".into(),
+        required_capability: Publish,
+        input_schema: json!({"type":"object","properties":{}}),
+    });
+    let mut published = None;
+    let driver = Driver {
+        tools: &tools,
+        context: &ContextConfig { max_recent_turns: 12 },
+        store: Some(&mut journal),
+        control: &Control::default(),
+        authority: json!({"limb_policy":policy,"workspace":computer.root()}),
     };
-    let mut journal = JsonlStore::new(journal_path).map_err(|e| e.to_string())?;
-    let published = std::cell::RefCell::new(None::<String>);
-    let status = run_with_proof(
-        &mut session,
-        model,
-        &tools,
-        &ContextConfig {
-            max_recent_turns: 12,
-        },
-        &mut journal,
-        |name, args| {
-            if name == "publish" {
-                let revision = store.publish_remote(
-                    &policy,
-                    computer,
-                    &[("10,15", "5"), ("10,10", "0"), ("-20,-10", "10")],
-                )?;
-                *published.borrow_mut() = Some(revision.clone());
-                Ok(format!("Verified and published {revision}"))
-            } else {
-                registry
-                    .dispatch(name, args, &caps, computer)
-                    .map_err(|e| e.to_string())
-            }
-        },
-        |_| {
-            if published.borrow().is_some() {
-                Ok(())
-            } else {
-                Err("No candidate passed independent verification".into())
-            }
-        },
-    );
+    let status = driver.run(&mut session, model, |_, _, decision| {
+        let Decision::ToolCall { name, arguments, .. } = decision else {
+            return published.clone().ok_or("No verified candidate published".into());
+        };
+        if name != "publish" {
+            return registry.dispatch(name, arguments, &caps, computer).map_err(|e| e.to_string());
+        }
+        let checks = [("10,15", "5"), ("10,10", "0"), ("-20,-10", "10")];
+        let revision = match remote {
+            Some(worker) => store.publish_remote(policy, worker, &checks)?,
+            None => store.publish(policy, computer.root(), &checks)?,
+        };
+        published = Some(revision.clone());
+        Ok(format!("Verified and published {revision}"))
+    });
     if status != RunStatus::Completed {
         return Err(format!("development session {status:?}"));
     }
-    published
-        .into_inner()
-        .ok_or("no verified publication".into())
+    published.ok_or("no verified publication".into())
 }
 
 /// Verify a fresh frozen model session against independently computed signed cents.
@@ -748,7 +609,7 @@ pub fn reuse(
     repository: &Path,
     revision: &str,
     input: &str,
-    model: &mut dyn crate::model::Model,
+    model: &mut dyn Model,
     journal_path: &Path,
 ) -> Result<Value, String> {
     reuse_with_scratch(repository, revision, input, model, journal_path, None)
@@ -760,59 +621,38 @@ pub fn reuse_with_scratch(
     repository: &Path,
     revision: &str,
     input: &str,
-    model: &mut dyn crate::model::Model,
+    model: &mut dyn Model,
     journal_path: &Path,
-    scratch: Option<&crate::ssh::SshComputer>,
+    scratch: Option<&SshComputer>,
 ) -> Result<Value, String> {
-    reuse_on_computer(
-        repository,
-        revision,
-        input,
-        model,
-        journal_path,
-        None,
-        scratch,
-    )
+    reuse_on_computer(repository, revision, input, model, journal_path, None, scratch)
 }
 
 pub fn reuse_on_computer(
     repository: &Path,
     revision: &str,
     input: &str,
-    model: &mut dyn crate::model::Model,
+    model: &mut dyn Model,
     journal_path: &Path,
-    execution: Option<&crate::ssh::SshComputer>,
-    scratch: Option<&crate::ssh::SshComputer>,
+    execution: Option<&SshComputer>,
+    scratch: Option<&SshComputer>,
 ) -> Result<Value, String> {
-    use crate::{
-        context::ContextConfig,
-        controller::run_with_proof,
-        store::JsonlStore,
-        tools::{Capability, ToolSpec},
-        types::{RunStatus, Session},
-    };
-    let (a, b) = input
-        .split_once(',')
-        .ok_or("expected expected,actual cents")?;
+    if execution.zip(scratch).is_some_and(|(a, b)| a.root() == b.root()) {
+        return Err("use separate execution and scratch workers".into());
+    }
+    let (a, b) = input.split_once(',').ok_or("expected expected,actual cents")?;
     let expected = a.parse::<i64>().map_err(|e| e.to_string())?;
     let actual = b.parse::<i64>().map_err(|e| e.to_string())?;
-    let discrepancy = actual
-        .checked_sub(expected)
-        .ok_or("discrepancy overflow")?
-        .to_string();
-    let policy = LimbPolicy {
-        revision: revision.into(),
-        morph: false,
-        generated_code: scratch.is_some(),
-    };
+    let discrepancy = actual.checked_sub(expected).ok_or("discrepancy overflow")?.to_string();
+    let policy =
+        LimbPolicy { revision: revision.into(), morph: false, generated_code: scratch.is_some() };
     let mut session = Session::new(
         "reuse",
         format!("Use the pinned reconcile package to compute the signed discrepancy for {input}."),
         8,
     );
-    session.authority = Some(
-        json!({"limb_policy":policy,"trusted_fixture":execution.is_none(),"isolated_execution":execution.is_some()}),
-    );
+    session.budget.max_tool_failures = 5;
+    let authority = json!({"limb_policy":policy,"execution":execution.map(Computer::root),"scratch":scratch.map(Computer::root)});
     let tool = ToolSpec {
         name: "run".into(),
         description: "Execute the pinned reconciliation package with expected,actual cents.".into(),
@@ -833,69 +673,63 @@ pub fn reuse_on_computer(
         });
     }
     let mut journal = JsonlStore::new(journal_path).map_err(|e| e.to_string())?;
-    let proof = std::cell::RefCell::new(None::<Value>);
-    let status = run_with_proof(
-        &mut session,
-        model,
-        &tools,
-        &ContextConfig::default(),
-        &mut journal,
-        |name, args| {
-            if name == "write_scratch" {
-                let computer = scratch.ok_or("temporary code denied")?;
-                computer
-                    .write_file(
-                        args["path"].as_str().ok_or("missing path")?,
-                        args["content"].as_str().ok_or("missing content")?,
-                    )
-                    .map_err(|e| e.to_string())?;
-                return Ok("Temporary file written".into());
-            }
-            if name == "run_generated" {
-                let computer = scratch.ok_or("temporary code denied")?;
-                let arguments: Vec<String> =
-                    serde_json::from_value(args["args"].clone()).map_err(|e| e.to_string())?;
-                let result = computer
-                    .run_package(&arguments)
-                    .map_err(|e| e.to_string())?;
-                return serde_json::to_string(&result).map_err(|e| e.to_string());
-            }
-            if name != "run" {
-                return Err("frozen policy denies this action".into());
-            }
+    let mut proof = None::<Value>;
+    let driver = Driver {
+        tools: &tools,
+        context: &ContextConfig::default(),
+        store: Some(&mut journal),
+        control: &Control::default(),
+        authority,
+    };
+    let status = driver.run(&mut session, model, |session, _, decision| {
+        let Decision::ToolCall { name, arguments: args, .. } = decision else {
+            return match &proof {
+                Some(e)
+                    if e["args"] == json!([input])
+                        && e["source_revision"] == revision
+                        && e["exit_code"] == 0
+                        && e["stdout"].as_str().map(str::trim) == Some(&discrepancy) =>
+                {
+                    Ok(String::new())
+                }
+                _ => Err("No independent evidence for the requested input and discrepancy".into()),
+            };
+        };
+        if name == "write_scratch" {
+            let computer = scratch.ok_or("temporary code denied")?;
+            computer
+                .write_file(
+                    args["path"].as_str().ok_or("missing path")?,
+                    args["content"].as_str().ok_or("missing content")?,
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok("Temporary file written".into());
+        }
+        if name == "run_generated" {
+            let computer = scratch.ok_or("temporary code denied")?;
             let arguments: Vec<String> =
                 serde_json::from_value(args["args"].clone()).map_err(|e| e.to_string())?;
-            if arguments.len() != 1 {
-                return Err("expected one argument".into());
-            }
-            let result = match execution {
-                Some(computer) => {
-                    invoke_remote(repository, revision, arguments[0].clone(), computer)?
-                }
-                None => invoke(repository, revision, arguments[0].clone())?,
-            };
-            *proof.borrow_mut() = Some(result.clone());
-            Ok(result.to_string())
-        },
-        |_| {
-            let proof = proof.borrow();
-            if proof.as_ref().is_some_and(|e| {
-                e["args"] == json!([input])
-                    && e["stdout"].as_str().map(str::trim) == Some(discrepancy.as_str())
-            }) {
-                Ok(())
-            } else {
-                Err(
-                    "The expected input and discrepancy have not been independently verified"
-                        .into(),
-                )
-            }
-        },
-    );
+            let result = computer
+                .run_package_controlled(&arguments, session.remaining(), &AtomicBool::new(false))
+                .map_err(|e| e.to_string())?;
+            return serde_json::to_string(&result).map_err(|e| e.to_string());
+        }
+        if name != "run" {
+            return Err("frozen policy denies this action".into());
+        }
+        let arguments: Vec<String> =
+            serde_json::from_value(args["args"].clone()).map_err(|e| e.to_string())?;
+        if arguments.len() != 1 {
+            return Err("expected one argument".into());
+        }
+        let result = match execution {
+            Some(computer) => invoke_remote(repository, revision, arguments[0].clone(), computer)?,
+            None => invoke(repository, revision, arguments[0].clone())?,
+        };
+        Ok(proof.insert(result).to_string())
+    });
     if status != RunStatus::Completed {
         return Err(format!("frozen session {status:?}"));
     }
-    proof
-        .into_inner()
-        .ok_or("no retained execution evidence".into())
+    proof.ok_or("no retained execution evidence".into())
 }

@@ -383,23 +383,3 @@ pub fn run_with_store(
         },
     )
 }
-
-pub(crate) fn run_with_proof(
-    s: &mut Session,
-    model: &mut dyn Model,
-    tools: &[ToolSpec],
-    context: &ContextConfig,
-    store: &mut JsonlStore,
-    mut tool: impl FnMut(&str, &Value) -> Result<String, String>,
-    mut verify: impl FnMut(&str) -> Result<(), String>,
-) -> RunStatus {
-    let authority = s.authority.clone().unwrap();
-    Driver { tools, context, store: Some(store), control: &Control::default(), authority }.run(
-        s,
-        model,
-        |_, _, d| match d {
-            Decision::ToolCall { name, arguments, .. } => tool(name, arguments),
-            Decision::Final { text } => verify(text).map(|_| String::new()),
-        },
-    )
-}
