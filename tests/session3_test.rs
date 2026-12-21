@@ -1,10 +1,4 @@
-//! # Session 3 Test Suite: State, Persistence, and Event Sourcing
-//!
-//! Verifies the durable state and replay mechanics established in Session 3:
-//! - Append-only JSONL event logging with immediate flushing.
-//! - Event-sourcing deterministic fold: $\text{Session} = \mathrm{fold}(\text{Events})$.
-//! - Failure budget enforcement halting runs on excessive tool errors.
-//! - Crash recovery and resumption: recovering session state mid-flight and continuing to completion.
+//! Session 3. Journal replay, failure limits and continuation between complete turns.
 
 use mini_harness::context::ContextConfig;
 use mini_harness::controller::run_with_store;

@@ -195,7 +195,7 @@ pub enum AcceptanceCriteria {
     None,
     /// Task is only complete if the specified file contains the expected substring.
     FileContains {
-        /// Relative path inside the workspace sandbox.
+        /// Relative path inside the workspace.
         path: String,
         /// Expected substring that must be present in the file content.
         expected: String,

@@ -1,47 +1,11 @@
-//! # Computer Module: Sandboxing, Path Safety, and Controlled Environment Effects
+//! The action environment behind File, Search and Run.
 //!
-//! In an agent harness, the model is an untrusted planner that emits text requests.
-//! If those text requests are executed directly against the operating system (for example, via
-//! `sh -c "$cmd"` or unrestricted filesystem APIs), catastrophic failure modes emerge:
+//! A model proposes an operation. The registry checks grants and arguments.
+//! The computer resolves workspace paths, bounds observations and runs fixed
+//! commands. A unique edit avoids replacing unrelated text.
 //!
-//! 1. **Path Escape / Directory Traversal**: `../../etc/passwd` or absolute paths reading or
-//!    overwriting system files outside the workspace.
-//! 2. **Arbitrary Command Injection**: Executing shell scripts containing destructive commands
-//!    (`rm -rf /`), network calls exfiltrating secrets, or long-running background processes.
-//! 3. **Context Window Blowout**: Commands that output megabytes of logs (like a verbose build
-//!    or infinite loop) flood the prompt context, exhausting token budgets and inducing amnesia.
-//! 4. **Destructive File Rewrites**: Rewriting entire source files from scratch frequently drops
-//!    unrelated functions, introduces syntax bugs, or silently deletes critical code.
-//!
-//! The [`Computer`] abstraction provides a typed action boundary. The local adapter
-//! is intended for trusted fixtures; OS isolation must be supplied independently.
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                       MODEL DECISION                        │
-//! │             {"name": "write_file", "path": ...}             │
-//! └──────────────────────────────┬──────────────────────────────┘
-//!                                │
-//!                                ▼
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                 TOOL REGISTRY / DISPATCH                    │
-//! └──────────────────────────────┬──────────────────────────────┘
-//!                                │
-//!                                ▼
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                   COMPUTER TRAIT BOUNDARY                   │
-//! │  - safe_resolve(): Path canonicalization & escape checks   │
-//! │  - bound_output(): Max byte & line quotas (UTF-8 safe)      │
-//! │  - edit_file(): Single-match unique substring substitution  │
-//! │  - run_tests(): Allowlisted 'cargo test' runner only        │
-//! └──────────────────────────────┬──────────────────────────────┘
-//!                                │
-//!                                ▼
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                 OPERATING SYSTEM / DISK                     │
-//! │                (Restricted to Workspace)                    │
-//! └─────────────────────────────────────────────────────────────┘
-//! ```
+//! A fixed command can still run arbitrary project code. Use trusted local
+//! fixtures or provide OS isolation on a separate worker.
 
 use std::fs;
 use std::io::Read;
@@ -100,7 +64,7 @@ impl std::fmt::Display for ComputerError {
 
 impl std::error::Error for ComputerError {}
 
-/// Bounded standard execution output from running a process in the sandbox.
+/// Bounded standard execution output from running a process in the workspace.
 ///
 /// Prevents large stdout/stderr streams from blowing out LLM token context limits.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -175,7 +139,7 @@ pub trait Computer {
             "generated code requires an authorized execution environment".into(),
         ))
     }
-    /// Return the canonical root directory of the workspace.
+    /// Identify the workspace by local root or SSH host alias.
     fn root(&self) -> &Path;
 }
 
@@ -253,8 +217,7 @@ impl LocalComputer {
     /// Bound string to max lines and max bytes to prevent context window blowout.
     ///
     /// Respects UTF-8 character boundaries when truncating byte slices so we never
-    /// produce invalid or corrupted multi-byte characters. Operates with zero heap
-    /// vector allocations.
+    /// split a multibyte character.
     fn bound_output(&self, text: &str) -> (String, bool) {
         let bytes = text.floor_char_boundary(self.max_output_bytes);
         let lines = text.split_inclusive('\n').take(self.max_output_lines).map(str::len).sum();
@@ -281,7 +244,7 @@ impl Computer for LocalComputer {
         }
         Ok(self.bound_output(&names.join("\n")).0)
     }
-    /// Reads a file within the sandbox, supporting 1-indexed start and end line ranges.
+    /// Reads a file within the workspace, supporting 1-indexed start and end line ranges.
     ///
     /// Line slicing allows the agent to inspect specific functions or diff regions
     /// without loading thousands of lines of code into its context window.
@@ -355,7 +318,7 @@ impl Computer for LocalComputer {
 
     /// Executes the test runner in the workspace root.
     ///
-    /// ## Sandboxing Invariant:
+    /// ## Command arguments
     /// Never invokes an arbitrary shell (`sh -c "$cmd"`).
     /// Instead, directly invokes `cargo test` and sanitizes the optional target filter
     /// to disallow shell operators (`;`, `&`, `|`, `-`).

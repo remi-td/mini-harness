@@ -1,10 +1,4 @@
-//! # Session 1 Test Suite: The Core Loop and Inversion of Control
-//!
-//! Verifies the foundational mechanics established in Session 1:
-//! - Autonomous turn execution under Inversion of Control.
-//! - Deterministic budget termination stopping rules.
-//! - Self-correcting recovery from malformed/non-JSON LLM responses.
-//! - 3-stage robust JSON decision parsing and markdown fence stripping.
+//! Session 1. The loop, request budgets and malformed responses.
 
 use mini_harness::controller::run;
 use mini_harness::model::FakeModel;

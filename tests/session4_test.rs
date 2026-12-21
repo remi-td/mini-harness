@@ -1,9 +1,4 @@
-//! # Session 4 Test Suite: Long-Horizon Work, Proof Verification, and Benchmark Suite
-//!
-//! Verifies the long-horizon discipline and verification mechanics established in Session 4:
-//! - "Proof over Prose": Evidence-based completion gates rejecting premature victory declarations.
-//! - Surgical file editing invariants (existence and uniqueness).
-//! - 100% pass rate across the full 10-task quantitative benchmark evaluation battery.
+//! Session 4. Completion checks, unique edits and the ten scripted evaluations.
 
 use mini_harness::computer::{Computer, LocalComputer};
 use mini_harness::context::ContextConfig;
