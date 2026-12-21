@@ -2,7 +2,7 @@
 use crate::{
     computer::{Computer, LocalComputer},
     context::ContextConfig,
-    controller::run_child,
+    controller::Control,
     model::Model,
     store::JsonlStore,
     tools::{Capability, ToolRegistry},
@@ -33,11 +33,7 @@ pub(crate) struct Children {
 
 impl Children {
     pub fn new(root: PathBuf, depth: usize) -> Self {
-        Self {
-            children: HashMap::new(),
-            root,
-            depth,
-        }
+        Self { children: HashMap::new(), root, depth }
     }
 
     pub fn has_pending(&self) -> bool {
@@ -46,14 +42,12 @@ impl Children {
 
     pub fn dispatch(
         &mut self,
-        cancellation: &AtomicBool,
-        slots: &crate::controller::ModelSlots,
+        control: &Control,
         session: &mut Session,
-        model: &mut (impl Model + ?Sized),
+        model: &mut dyn Model,
         name: &str,
         args: &Value,
         caps: &HashSet<Capability>,
-        trusted_local_execution: bool,
     ) -> Result<String, String> {
         if !caps.contains(&Capability::LaunchHarness) {
             return Err("delegation denied".into());
@@ -67,24 +61,14 @@ impl Children {
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| *n > 0)
                 .ok_or("invalid child budget")?;
-            if steps
-                >= session
-                    .budget
-                    .max_steps
-                    .saturating_sub(session.budget.current_step)
-            {
+            if steps >= session.budget.max_steps.saturating_sub(session.budget.current_step) {
                 return Err("insufficient remaining budget".into());
             }
-            let task = args["subtask"]
-                .as_str()
-                .ok_or("missing subtask")?
-                .to_owned();
-            let path = args["path"]
-                .as_str()
-                .ok_or("missing artifact path")?
-                .to_owned();
+            let task = args["subtask"].as_str().ok_or("missing subtask")?.to_owned();
+            let path = args["path"].as_str().ok_or("missing artifact path")?.to_owned();
             let expected = args["expected"]
                 .as_str()
+                .filter(|text| !text.is_empty())
                 .ok_or("missing expected artifact content")?
                 .to_owned();
             let requested_caps: Option<HashSet<Capability>> = args
@@ -92,10 +76,7 @@ impl Children {
                 .map(|value| serde_json::from_value(value.clone()))
                 .transpose()
                 .map_err(|e| e.to_string())?;
-            if requested_caps
-                .as_ref()
-                .is_some_and(|requested| !requested.is_subset(caps))
-            {
+            if requested_caps.as_ref().is_some_and(|requested| !requested.is_subset(caps)) {
                 return Err("child capability escalation denied".into());
             }
             let mut child_model = model.child(&task).map_err(|e| e.to_string())?;
@@ -114,34 +95,24 @@ impl Children {
                     return Err("too many child input files".into());
                 }
                 for (path, content) in inputs {
-                    computer
-                        .write_file(&path, &content)
-                        .map_err(|e| e.to_string())?;
+                    computer.write_file(&path, &content).map_err(|e| e.to_string())?;
                 }
             }
             let mut store = JsonlStore::new(dir.join("events.jsonl")).map_err(|e| e.to_string())?;
             let mut child_session = Session::new(format!("{}/{}", session.id, id), task, steps)
-                .with_acceptance(AcceptanceCriteria::FileContains {
-                    path: path.clone(),
-                    expected,
-                });
+                .with_acceptance(AcceptanceCriteria::FileContains { path: path.clone(), expected });
             child_session.deadline_ms = session.deadline_ms;
-            child_session.budget.max_tool_failures = session
-                .budget
-                .max_tool_failures
-                .saturating_sub(session.budget.failure_count);
+            child_session.budget.max_tool_failures =
+                session.budget.max_tool_failures.saturating_sub(session.budget.failure_count);
             let mut child_caps = requested_caps.unwrap_or_else(|| caps.clone());
             // The child workspace uses the trusted-local backend. Do not move
             // executable authority from a remote isolated worker into the host.
             child_caps.remove(&Capability::RunGeneratedCode);
-            if !trusted_local_execution {
-                child_caps.remove(&Capability::RunTests);
-            }
-            let cancel = Arc::new(AtomicBool::new(false));
-            let token = cancel.clone();
-            let depth = self.depth + 1;
-            let slots = slots.clone();
-            let worker = std::thread::spawn(move || {
+            child_caps.remove(&Capability::RunTests);
+            let child = control.child();
+            let cancel = child.cancel.clone();
+            session.budget.max_steps -= steps;
+            let worker = std::thread::Builder::new().spawn(move || {
                 // Keep the disposable workspace alive through execution and verification.
                 let _workspace = workspace;
                 let started = std::time::Instant::now();
@@ -149,7 +120,7 @@ impl Children {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis();
-                let status = run_child(
+                let status = child.workspace(
                     &mut child_session,
                     child_model.as_mut(),
                     &ToolRegistry::new(),
@@ -157,15 +128,11 @@ impl Children {
                     &mut store,
                     &computer,
                     &child_caps,
-                    depth,
-                    &token,
-                    &slots,
+
                 );
                 let artifact = if status == RunStatus::Completed {
                     Some(
-                        computer
-                            .read_file(&path, None, None)
-                            .map_err(|e| e.to_string())?,
+                        computer.artifact(&path)?,
                     )
                 } else {
                     None
@@ -176,16 +143,9 @@ impl Children {
                 Ok(
                     serde_json::json!({"status":status,"artifact":artifact,"steps":used,"start_ms":start_ms,"end_ms":start_ms+elapsed_ms,"elapsed_ms":elapsed_ms}),
                 )
-            });
-            session.budget.max_steps -= steps;
-            self.children.insert(
-                id.clone(),
-                Child {
-                    cancel,
-                    worker: Some(worker),
-                    reserved: steps,
-                },
-            );
+            }).map_err(|e|{session.budget.max_steps+=steps;e.to_string()})?;
+            self.children
+                .insert(id.clone(), Child { cancel, worker: Some(worker), reserved: steps });
             return Ok(id);
         }
         let id = args["id"].as_str().ok_or("missing child id")?;
@@ -198,7 +158,7 @@ impl Children {
         }
         let worker = child.worker.take().ok_or("child already joined")?;
         while !worker.is_finished() {
-            if cancellation.load(Ordering::Relaxed) {
+            if control.stopped(session) {
                 child.cancel.store(true, Ordering::Relaxed);
             }
             std::thread::sleep(std::time::Duration::from_millis(10));

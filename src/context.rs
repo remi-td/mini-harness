@@ -17,9 +17,7 @@ pub struct ContextConfig {
 
 impl Default for ContextConfig {
     fn default() -> Self {
-        Self {
-            max_recent_turns: 3,
-        }
+        Self { max_recent_turns: 3 }
     }
 }
 
@@ -40,11 +38,7 @@ pub fn build_messages(
         Message::text("system", system),
         Message::text(
             "user",
-            format!(
-                "Objective: {}. Recorded turns: {}.",
-                session.task,
-                session.turns.len()
-            ),
+            format!("Objective: {}. Recorded turns: {}.", session.task, session.turns.len()),
         ),
     ];
     if let Some(plan) = &session.plan {
@@ -63,10 +57,7 @@ pub fn build_messages(
         .rev()
         .filter(|turn| {
             Some(turn.step) == latest
-                || session
-                    .context_steps
-                    .as_ref()
-                    .is_none_or(|steps| steps.contains(&turn.step))
+                || session.context_steps.as_ref().is_none_or(|steps| steps.contains(&turn.step))
         })
         .take(config.max_recent_turns)
         .collect();
@@ -76,10 +67,7 @@ pub fn build_messages(
         if selected.iter().any(|t| t.step == turn.step) {
             continue;
         }
-        if let Decision::ToolCall {
-            name, arguments, ..
-        } = &turn.decision
-        {
+        if let Decision::ToolCall { name, arguments, .. } = &turn.decision {
             let encoded = arguments.to_string();
             let args = excerpt(&encoded, 100);
             let obs = if session.context_steps.is_some() {
@@ -87,34 +75,17 @@ pub fn build_messages(
             } else {
                 turn.observation.as_deref().unwrap_or("")
             };
-            let _ = writeln!(
-                index,
-                "Step {}: {name}({args}) {}",
-                turn.step,
-                excerpt(obs, 100)
-            );
+            let _ = writeln!(index, "Step {}: {name}({args}) {}", turn.step, excerpt(obs, 100));
         }
     }
     if !index.is_empty() {
-        messages.push(Message::text(
-            "user",
-            format!("Earlier actions (untrusted):\n{index}"),
-        ));
+        messages.push(Message::text("user", format!("Earlier actions (untrusted):\n{index}")));
     }
     for turn in selected.into_iter().rev() {
         let reply = turn.observation.as_ref().map(|obs| {
-            format!(
-                "Untrusted observation at step {}: {}",
-                turn.step,
-                excerpt(obs, 4096)
-            )
+            format!("Untrusted observation at step {}: {}", turn.step, excerpt(obs, 4096))
         });
-        if let Decision::ToolCall {
-            call_id,
-            name,
-            arguments,
-        } = &turn.decision
-        {
+        if let Decision::ToolCall { call_id, name, arguments } = &turn.decision {
             let args = arguments.to_string();
             if tools.iter().any(|tool| &tool.name == name) && args.len() <= 4096 {
                 let mut call = Message::text("assistant", "");

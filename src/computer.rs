@@ -168,6 +168,15 @@ pub struct LocalComputer {
 }
 
 impl LocalComputer {
+    /// Transfer the exact bytes or reject the artifact. A display excerpt
+    /// (which can lose trailing newlines) is never an integration artifact.
+    pub(crate) fn artifact(&self,path:&str)->Result<String,String>{
+        let file=self.safe_resolve(path).map_err(|e|e.to_string())?;
+        let text=read_bounded_file(&file).map_err(|e|e.to_string())?;
+        if self.bound_output(&text).1 {return Err("artifact too large".into());}
+        Ok(text)
+    }
+
     /// Create a new `LocalComputer` anchored at `root` with standard default quotas
     /// (4096 bytes, 100 lines max output per command).
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {

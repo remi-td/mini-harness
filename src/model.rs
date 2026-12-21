@@ -43,12 +43,7 @@ pub struct Message {
 }
 impl Message {
     pub fn text(role: &str, content: impl Into<String>) -> Self {
-        Self {
-            role: role.into(),
-            content: content.into(),
-            tool_calls: None,
-            tool_call_id: None,
-        }
+        Self { role: role.into(), content: content.into(), tool_calls: None, tool_call_id: None }
     }
 }
 
@@ -75,9 +70,7 @@ pub trait Model: Send {
         timeout: Duration,
     ) -> Result<Completion, ModelError>;
     fn child(&mut self, _task: &str) -> Result<Box<dyn Model>, ModelError> {
-        Err(ModelError::Configuration(
-            "No child model configured".into(),
-        ))
+        Err(ModelError::Configuration("No child model configured".into()))
     }
 }
 
@@ -93,12 +86,9 @@ fn setting(name: &str) -> Option<String> {
 
 fn decode_native_call(message: &Value) -> Result<Decision, ModelError> {
     let calls = &message["tool_calls"];
-    let calls = calls
-        .as_array()
-        .filter(|calls| calls.len() == 1)
-        .ok_or_else(|| {
-            ModelError::MalformedOutput("Expected exactly one native tool call".into())
-        })?;
+    let calls = calls.as_array().filter(|calls| calls.len() == 1).ok_or_else(|| {
+        ModelError::MalformedOutput("Expected exactly one native tool call".into())
+    })?;
     let call = &calls[0];
     let call_id = call["id"]
         .as_str()
@@ -115,9 +105,7 @@ fn decode_native_call(message: &Value) -> Result<Decision, ModelError> {
         value => value.clone(),
     };
     if !arguments.is_object() {
-        return Err(ModelError::MalformedOutput(
-            "Native arguments must be an object".into(),
-        ));
+        return Err(ModelError::MalformedOutput("Native arguments must be an object".into()));
     }
     Ok(Decision::tool_call(call_id, name, arguments))
 }
@@ -150,11 +138,9 @@ pub fn parse_decision(raw: &str) -> Result<Decision, ModelError> {
     }
     let decision = serde_json::from_value(value).map_err(invalid)?;
     match &decision {
-        Decision::ToolCall {
-            call_id,
-            name,
-            arguments,
-        } if call_id.is_empty() || name.is_empty() || !arguments.is_object() => {
+        Decision::ToolCall { call_id, name, arguments }
+            if call_id.is_empty() || name.is_empty() || !arguments.is_object() =>
+        {
             Err(ModelError::MalformedOutput("Invalid tool call".into()))
         }
         _ => Ok(decision),
@@ -171,17 +157,11 @@ pub struct FakeModel {
 
 impl FakeModel {
     pub fn from_decisions(decisions: Vec<Decision>) -> Self {
-        Self {
-            outputs: decisions.into_iter().map(Ok).collect(),
-            ..Self::default()
-        }
+        Self { outputs: decisions.into_iter().map(Ok).collect(), ..Self::default() }
     }
 
     pub fn from_raw_outputs(outputs: Vec<&str>) -> Self {
-        Self {
-            outputs: outputs.into_iter().map(parse_decision).collect(),
-            ..Self::default()
-        }
+        Self { outputs: outputs.into_iter().map(parse_decision).collect(), ..Self::default() }
     }
 
     pub fn with_children(mut self, children: Vec<FakeModel>) -> Self {
@@ -212,10 +192,7 @@ impl Model for FakeModel {
     ) -> Result<Completion, ModelError> {
         std::thread::sleep(self.delay.min(timeout));
         Ok(Completion {
-            decision: self
-                .outputs
-                .pop_front()
-                .ok_or(ModelError::ExhaustedOutputs)?,
+            decision: self.outputs.pop_front().ok_or(ModelError::ExhaustedOutputs)?,
             usage: Usage::default(),
         })
     }
@@ -278,11 +255,9 @@ fn pilot_ledger(path: &std::path::Path, event: Value, reserve: bool) -> Result<(
         .create(true)
         .open(path)
         .map_err(|e| ModelError::Configuration(e.to_string()))?;
-    file.lock()
-        .map_err(|e| ModelError::Configuration(e.to_string()))?;
+    file.lock().map_err(|e| ModelError::Configuration(e.to_string()))?;
     let mut entries = String::new();
-    file.read_to_string(&mut entries)
-        .map_err(|e| ModelError::Configuration(e.to_string()))?;
+    file.read_to_string(&mut entries).map_err(|e| ModelError::Configuration(e.to_string()))?;
     let mut requests = 0;
     let mut settled = 0;
     let mut spent = 0.0;
@@ -293,9 +268,8 @@ fn pilot_ledger(path: &std::path::Path, event: Value, reserve: bool) -> Result<(
             requests += 1;
         }
         if value["kind"] == "response" {
-            if let Some(cost) = value["usage"]["cost"]
-                .as_f64()
-                .filter(|cost| cost.is_finite() && *cost >= 0.0)
+            if let Some(cost) =
+                value["usage"]["cost"].as_f64().filter(|cost| cost.is_finite() && *cost >= 0.0)
             {
                 settled += 1;
                 spent += cost;
@@ -303,9 +277,7 @@ fn pilot_ledger(path: &std::path::Path, event: Value, reserve: bool) -> Result<(
         }
     }
     if settled > requests {
-        return Err(ModelError::Configuration(
-            "Pilot ledger has unmatched response".into(),
-        ));
+        return Err(ModelError::Configuration("Pilot ledger has unmatched response".into()));
     }
     // Unknown costs remain reserved. Completed costs replace their reservations.
     // Keep $0.20 of the approved $1 as margin, with an additional request cap.
@@ -325,10 +297,7 @@ impl Model for OpenRouterModel {
         format!("openrouter:{}", self.model)
     }
     fn child(&mut self, _task: &str) -> Result<Box<dyn Model>, ModelError> {
-        Ok(Box::new(Self::new(
-            self.api_key.clone(),
-            self.model.clone(),
-        )))
+        Ok(Box::new(Self::new(self.api_key.clone(), self.model.clone())))
     }
     fn complete(
         &mut self,
@@ -375,9 +344,7 @@ impl Model for OpenRouterModel {
             serde_json::to_vec(&payload).map_err(|e| ModelError::Configuration(e.to_string()))?;
         let limit = if ledger.is_some() { 32 } else { 128 };
         if bytes.len() > limit * 1024 {
-            return Err(ModelError::Configuration(format!(
-                "Request exceeds {limit} KiB"
-            )));
+            return Err(ModelError::Configuration(format!("Request exceeds {limit} KiB")));
         }
         if let Some(path) = &ledger {
             pilot_ledger(
@@ -410,9 +377,7 @@ impl Model for OpenRouterModel {
             .read_to_end(&mut bytes)
             .map_err(|e| ModelError::Http(e.to_string()))?;
         if bytes.len() > 1024 * 1024 {
-            return Err(ModelError::MalformedOutput(
-                "Provider response exceeds one MiB".into(),
-            ));
+            return Err(ModelError::MalformedOutput("Provider response exceeds one MiB".into()));
         }
         let body: Value =
             serde_json::from_slice(&bytes).map_err(|e| ModelError::Http(e.to_string()))?;
@@ -431,18 +396,17 @@ impl Model for OpenRouterModel {
         let message = &body["choices"][0]["message"];
         let decision = if !message["tool_calls"].is_null() {
             let call = decode_native_call(message);
-            if let (Ok(Decision::ToolCall { call_id, .. }), Some(details)) = (
-                &call,
-                message.get("reasoning_details").filter(|v| v.is_array()),
-            ) {
+            if let (Ok(Decision::ToolCall { call_id, .. }), Some(details)) =
+                (&call, message.get("reasoning_details").filter(|v| v.is_array()))
+            {
                 self.reasoning.insert(call_id.clone(), details.clone());
             }
             call
         } else {
             match message["content"].as_str().map(str::trim) {
-                None | Some("") => Err(ModelError::MalformedOutput(
-                    "Missing message content".into(),
-                )),
+                None | Some("") => {
+                    Err(ModelError::MalformedOutput("Missing message content".into()))
+                }
                 Some(text) if !tools.is_empty() && !text.starts_with(['{', '`']) => {
                     Ok(Decision::final_answer(text))
                 }
@@ -470,15 +434,6 @@ mod pilot_tests {
     #[test]
     fn concurrent_pilot_reservations_cannot_exceed_budget() {
         let dir = tempfile::tempdir().unwrap();
-        if serde_json::to_vec(&payload)
-            .map_err(|e| ModelError::Configuration(e.to_string()))?
-            .len()
-            > 128 * 1024
-        {
-            return Err(ModelError::Configuration(
-                "Provider request exceeds 128 KiB".into(),
-            ));
-        }
         let ledger = dir.path().join("ledger.jsonl");
         let accepted = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..8)
@@ -497,43 +452,19 @@ mod pilot_tests {
                     })
                 })
                 .collect();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().unwrap())
-                .sum::<usize>()
+            workers.into_iter().map(|worker| worker.join().unwrap()).sum::<usize>()
         });
         assert_eq!(accepted, 32);
-        assert!(pilot_ledger(
-            &ledger,
-            json!({"kind":"reservation","reserved_usd":0.025}),
-            true
-        )
-        .is_err());
-        pilot_ledger(
-            &ledger,
-            json!({"kind":"response","usage":{"cost":0.001}}),
-            false,
-        )
-        .unwrap();
+        assert!(pilot_ledger(&ledger, json!({"kind":"reservation","reserved_usd":0.025}), true)
+            .is_err());
+        pilot_ledger(&ledger, json!({"kind":"response","usage":{"cost":0.001}}), false).unwrap();
         // One known response replaces its reservation; two are needed before
         // another full reservation fits under the conservative ceiling.
-        assert!(pilot_ledger(
-            &ledger,
-            json!({"kind":"reservation","reserved_usd":0.025}),
-            true
-        )
-        .is_err());
-        pilot_ledger(
-            &ledger,
-            json!({"kind":"response","usage":{"cost":0.001}}),
-            false,
-        )
-        .unwrap();
-        assert!(pilot_ledger(
-            &ledger,
-            json!({"kind":"reservation","reserved_usd":0.025}),
-            true
-        )
-        .is_ok());
+        assert!(pilot_ledger(&ledger, json!({"kind":"reservation","reserved_usd":0.025}), true)
+            .is_err());
+        pilot_ledger(&ledger, json!({"kind":"response","usage":{"cost":0.001}}), false).unwrap();
+        assert!(
+            pilot_ledger(&ledger, json!({"kind":"reservation","reserved_usd":0.025}), true).is_ok()
+        );
     }
 }

@@ -108,37 +108,38 @@ fn test_interrupted_session_resumption() {
     let dir = tempdir().unwrap();
     let log_path = dir.path().join("resume.jsonl");
 
-    // Simulate an interrupted run by writing events up to turn 1 tool result
-    let events = vec![
-        Event {
-            id: 1,
-            timestamp_ms: 0,
-            kind: EventKind::Task,
-            payload: serde_json::json!({ "task": "Resume after crash" }),
-        },
-        Event {
-            id: 2,
-            timestamp_ms: 0,
-            kind: EventKind::ModelDecision,
-            payload: serde_json::json!({
-                "type": "tool_call",
-                "call_id": "c1",
-                "name": "read_file",
-                "arguments": { "path": "notes.txt" }
-            }),
-        },
-        Event {
-            id: 3,
-            timestamp_ms: 0,
-            kind: EventKind::ToolResult,
-            payload: serde_json::json!({
-                "call_id": "c1",
-                "observation": "Step 1 complete.",
-                "is_error": false
-            }),
-        },
-    ];
-
+    // Use a real synced prefix. Never fabricate missing authority or counters.
+    let mut original = Session::new("recover", "Resume after crash", 4);
+    let mut script = FakeModel::from_decisions(vec![
+        Decision::tool_call("c1", "read_file", serde_json::json!({"path":"notes.txt"})),
+        Decision::final_answer("finished"),
+    ]);
+    let mut source = JsonlStore::new(dir.path().join("source.jsonl")).unwrap();
+    run_with_store(
+        &mut original,
+        &mut script,
+        ToolRegistry::new().specs(),
+        &ContextConfig::default(),
+        &mut source,
+        |_, _| Ok("Step 1 complete.".into()),
+    );
+    let mut events = original.events;
+    let end = events
+        .iter()
+        .position(|e| e.kind == EventKind::ToolResult)
+        .unwrap();
+    events.truncate(end + 1);
+    let mut invalid = events.clone();
+    invalid.push(Event {
+        id: invalid.len() as u64 + 1,
+        timestamp_ms: 0,
+        kind: EventKind::Final,
+        payload: serde_json::json!({}),
+    });
+    assert!(replay_session(&invalid).is_err());
+    assert!(replay_session(&invalid[..1]).is_ok());
+    invalid[0].payload = serde_json::json!({"task":"legacy"});
+    assert!(replay_session(&invalid[..1]).is_err());
     let mut store = JsonlStore::new(&log_path).unwrap();
     for e in &events {
         store.append(e).unwrap();
@@ -149,6 +150,21 @@ fn test_interrupted_session_resumption() {
     let mut resumed_session = replay_session(&loaded_events).unwrap();
     assert_eq!(resumed_session.status, RunStatus::Running);
     assert_eq!(resumed_session.turns.len(), 1);
+
+    let mut altered = resumed_session.clone();
+    altered.budget.max_steps += 1;
+    assert_eq!(
+        run_with_store(
+            &mut altered,
+            &mut FakeModel::default(),
+            ToolRegistry::new().specs(),
+            &ContextConfig::default(),
+            &mut store,
+            |_, _| panic!()
+        ),
+        RunStatus::Failed
+    );
+    assert_eq!(JsonlStore::read_events(&log_path).unwrap(), events);
 
     // Provide model with the next decision to finish the task
     let remaining_decisions = vec![Decision::final_answer("Task completed after resumption.")];
@@ -168,5 +184,8 @@ fn test_interrupted_session_resumption() {
 
     assert_eq!(status, RunStatus::Completed);
     assert_eq!(resumed_session.turns.len(), 2);
-    assert!(matches!(resumed_session.turns[1].decision, Decision::Final { .. }));
+    assert!(matches!(
+        resumed_session.turns[1].decision,
+        Decision::Final { .. }
+    ));
 }

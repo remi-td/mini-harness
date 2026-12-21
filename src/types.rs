@@ -56,18 +56,12 @@ impl Decision {
         name: impl Into<String>,
         arguments: serde_json::Value,
     ) -> Self {
-        Self::ToolCall {
-            call_id: call_id.into(),
-            name: name.into(),
-            arguments,
-        }
+        Self::ToolCall { call_id: call_id.into(), name: name.into(), arguments }
     }
 
     /// Convenient constructor for a `Final` decision.
     pub fn final_answer(text: impl Into<String>) -> Self {
-        Self::Final {
-            text: text.into(),
-        }
+        Self::Final { text: text.into() }
     }
 }
 
@@ -93,7 +87,7 @@ pub enum RunStatus {
 pub struct Budget {
     /// Maximum allowed loop turns (`step <= max_steps`).
     pub max_steps: usize,
-    /// Current step counter, incremented after each model completion.
+    /// Current step counter, incremented before each model request.
     pub current_step: usize,
     /// Maximum allowable tool or verification failures before forcing an early halt.
     pub max_tool_failures: usize,
@@ -109,12 +103,7 @@ impl Budget {
 
     /// Creates a budget with custom step and failure limits.
     pub fn with_limits(max_steps: usize, max_failures: usize) -> Self {
-        Self {
-            max_steps,
-            current_step: 0,
-            max_tool_failures: max_failures,
-            failure_count: 0,
-        }
+        Self { max_steps, current_step: 0, max_tool_failures: max_failures, failure_count: 0 }
     }
 
     /// Checks whether any stopping rule has been triggered.
@@ -157,6 +146,10 @@ pub struct Turn {
 pub enum EventKind {
     /// Provider-reported token counts, nullable when unknown.
     Usage,
+    /// A failed provider call or invalid response, never dispatched.
+    ModelError,
+    /// Controller feedback on a proposed final.
+    Rejected,
     /// Inference budget was charged before requesting a completion.
     ModelRequest,
     /// The session was initialized with a task goal.
@@ -247,7 +240,7 @@ impl AcceptanceCriteria {
 ///
 /// The `Session` struct is the single source of truth for an ongoing or replayed agent run.
 /// It contains everything required to build prompt contexts, enforce budgets, and resume execution.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     /// Unique identifier for this session run.
     pub id: String,
@@ -277,22 +270,14 @@ pub struct Session {
 }
 
 impl Session {
-    /// Initializes a new session with an initial `EventKind::Task` event.
+    /// Initializes a new session before the controller binds and journals its configuration.
     pub fn new(id: impl Into<String>, task: impl Into<String>, max_steps: usize) -> Self {
-        let task_str = task.into();
-        let initial_event = Event {
-            id: 1,
-            timestamp_ms: 0,
-            kind: EventKind::Task,
-            payload: serde_json::json!({ "task": &task_str }),
-        };
-
         Self {
             id: id.into(),
-            task: task_str,
+            task: task.into(),
             status: RunStatus::Running,
             budget: Budget::new(max_steps),
-            events: vec![initial_event],
+            events: Vec::new(),
             turns: Vec::new(),
             plan: None,
             acceptance_criteria: AcceptanceCriteria::default(),
