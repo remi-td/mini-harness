@@ -269,7 +269,7 @@ pub fn run_with_verification(
     registry: &ToolRegistry,
     context: &ContextConfig,
     store: &mut JsonlStore,
-    computer: &impl Computer,
+    computer: &dyn Computer,
     caps: &HashSet<Capability>,
 ) -> RunStatus {
     Control::default().workspace(s, model, registry, context, store, computer, caps)
@@ -284,19 +284,14 @@ impl Control {
         registry: &ToolRegistry,
         context: &ContextConfig,
         store: &mut JsonlStore,
-        computer: &impl Computer,
+        computer: &dyn Computer,
         caps: &HashSet<Capability>,
     ) -> RunStatus {
         let mut grants: Vec<_> = caps.iter().map(|c| format!("{c:?}")).collect();
         grants.sort();
         let depth = self.ancestors.len();
         let authority = json!({"capabilities":grants,"workspace":computer.root(),"depth":depth,"window":context.max_recent_turns});
-        let tools: Vec<_> = registry
-            .specs()
-            .iter()
-            .filter(|t| caps.contains(&t.required_capability) || t.name == "context")
-            .cloned()
-            .collect();
+        let tools = registry.visible(caps);
         let mut children =
             crate::delegation::Children::new(store.path().with_extension("children"), depth);
         Driver { tools: &tools, context, store: Some(store), control: self, authority }.run(

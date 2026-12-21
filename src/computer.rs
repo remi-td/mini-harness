@@ -50,8 +50,14 @@ const MAX_FILE_BYTES: usize = 1024 * 1024;
 
 fn read_bounded_file(path: &Path) -> Result<String, ComputerError> {
     let mut bytes = Vec::new();
-    fs::File::open(path).map_err(|e| ComputerError::Io(e.to_string()))?.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| ComputerError::Io(e.to_string()))?;
-    if bytes.len() > MAX_FILE_BYTES { return Err(ComputerError::Io("file exceeds one MiB fixture limit".into())); }
+    fs::File::open(path)
+        .map_err(|e| ComputerError::Io(e.to_string()))?
+        .take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ComputerError::Io(e.to_string()))?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(ComputerError::Io("file exceeds one MiB fixture limit".into()));
+    }
     String::from_utf8(bytes).map_err(|e| ComputerError::Io(e.to_string()))
 }
 
@@ -87,7 +93,7 @@ impl std::fmt::Display for ComputerError {
                 write!(f, "Policy denied: command '{cmd}' is not in allowlist")
             }
             ComputerError::Io(err) => write!(f, "IO error: {err}"),
-            ComputerError::Unresolved(err) => write!(f,"unresolved_effect: {err}"),
+            ComputerError::Unresolved(err) => write!(f, "unresolved_effect: {err}"),
         }
     }
 }
@@ -133,13 +139,22 @@ pub trait Computer {
 
     /// Execute the project's test suite via an allowlisted test runner (`cargo test`).
     fn run_tests(&self, target: Option<&str>) -> Result<CommandOutput, ComputerError>;
-    fn run_tests_controlled(&self, target: Option<&str>, _timeout: std::time::Duration, _cancel: &std::sync::atomic::AtomicBool) -> Result<CommandOutput, ComputerError> {
+    fn run_tests_controlled(
+        &self,
+        target: Option<&str>,
+        _timeout: std::time::Duration,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<CommandOutput, ComputerError> {
         self.run_tests(target)
     }
-    fn run_package_controlled(&self, args: &[String], _timeout: std::time::Duration, _cancel: &std::sync::atomic::AtomicBool) -> Result<CommandOutput, ComputerError> {
+    fn run_package_controlled(
+        &self,
+        args: &[String],
+        _timeout: std::time::Duration,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<CommandOutput, ComputerError> {
         self.run_package(args)
     }
-    fn trusted_local_execution(&self) -> bool { false }
 
     /// Create or overwrite a file within the workspace.
     fn write_file(&self, path: &str, content: &str) -> Result<(), ComputerError>;
@@ -147,11 +162,18 @@ pub trait Computer {
     /// Perform a localized, surgical replacement of `target` with `replacement` in a file.
     ///
     /// Fails if `target` is not found, or appears more than once (ambiguous edit).
-    fn edit_file(&self, path: &str, target: &str, replacement: &str) -> Result<String, ComputerError>;
+    fn edit_file(
+        &self,
+        path: &str,
+        target: &str,
+        replacement: &str,
+    ) -> Result<String, ComputerError>;
 
     /// Run a generated Cargo package, when the backend explicitly supports it.
     fn run_package(&self, _args: &[String]) -> Result<CommandOutput, ComputerError> {
-        Err(ComputerError::CommandDisallowed("generated code requires an authorized execution environment".into()))
+        Err(ComputerError::CommandDisallowed(
+            "generated code requires an authorized execution environment".into(),
+        ))
     }
     /// Return the canonical root directory of the workspace.
     fn root(&self) -> &Path;
@@ -170,10 +192,12 @@ pub struct LocalComputer {
 impl LocalComputer {
     /// Transfer the exact bytes or reject the artifact. A display excerpt
     /// (which can lose trailing newlines) is never an integration artifact.
-    pub(crate) fn artifact(&self,path:&str)->Result<String,String>{
-        let file=self.safe_resolve(path).map_err(|e|e.to_string())?;
-        let text=read_bounded_file(&file).map_err(|e|e.to_string())?;
-        if self.bound_output(&text).1 {return Err("artifact too large".into());}
+    pub(crate) fn artifact(&self, path: &str) -> Result<String, String> {
+        let file = self.safe_resolve(path).map_err(|e| e.to_string())?;
+        let text = read_bounded_file(&file).map_err(|e| e.to_string())?;
+        if self.bound_output(&text).1 {
+            return Err("artifact too large".into());
+        }
         Ok(text)
     }
 
@@ -184,76 +208,46 @@ impl LocalComputer {
     }
 
     /// Create a new `LocalComputer` with custom output quota limits.
-    pub fn with_limits(root: impl Into<PathBuf>, max_bytes: usize, max_lines: usize) -> std::io::Result<Self> {
+    pub fn with_limits(
+        root: impl Into<PathBuf>,
+        max_bytes: usize,
+        max_lines: usize,
+    ) -> std::io::Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root)?;
         let canonical_root = root.canonicalize()?;
-        Ok(Self {
-            root: canonical_root,
-            max_output_bytes: max_bytes,
-            max_output_lines: max_lines,
-        })
+        Ok(Self { root: canonical_root, max_output_bytes: max_bytes, max_output_lines: max_lines })
     }
 
     /// Resolves and validates that a given path is strictly inside the workspace root.
     ///
-    /// ## Defense In Depth:
-    /// 1. **Component Inspection**: Explicitly rejects any path component matching `..` (ParentDir).
-    /// 2. **Prefix Verification**: Rejects absolute paths that do not start with `root`.
-    /// 3. **Canonicalization**: Resolves symlinks for existing files/directories and ensures the
-    ///    canonical physical target resides inside `root`.
-    /// 4. **New File Parent Verification**: If creating a new file, validates that its parent
-    ///    directory exists and is inside `root`.
+    /// Reject traversal before touching a component. This assumes a stable
+    /// trusted directory tree. OS isolation must handle hostile concurrent writers.
     pub fn safe_resolve(&self, relative: &str) -> Result<PathBuf, ComputerError> {
         let path = Path::new(relative);
-        let mut checking = self.root.clone();
-        let relative_path = if path.is_absolute() { path.strip_prefix(&self.root).unwrap_or(path) } else { path };
-        for part in relative_path.components() {
-            checking.push(part);
-            if fs::symlink_metadata(&checking).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(ComputerError::PathEscape(relative.to_string()));
-            }
-        }
-
-        // Reject absolute paths that don't belong to root, or paths containing ParentDir (..)
-        if (path.is_absolute() && !path.starts_with(&self.root))
-            || path.components().any(|c| c == Component::ParentDir)
-        {
-            return Err(ComputerError::PathEscape(relative.to_string()));
-        }
-
-        let full_path = if path.is_absolute() {
-            path.to_path_buf()
+        let invalid = || ComputerError::PathEscape(relative.into());
+        let relative = if path.is_absolute() {
+            path.strip_prefix(&self.root).map_err(|_| invalid())?
         } else {
-            self.root.join(path)
+            path
         };
-
-        // If file exists, check its canonical path (resolves symlinks)
-        if full_path.exists() {
-            let canonical = full_path
-                .canonicalize()
-                .map_err(|e| ComputerError::Io(e.to_string()))?;
-            if !canonical.starts_with(&self.root) {
-                return Err(ComputerError::PathEscape(relative.to_string()));
+        let mut result = self.root.clone();
+        for part in relative.components() {
+            if part == Component::ParentDir {
+                return Err(invalid());
             }
-            Ok(canonical)
-        } else {
-            // For new files that don't exist yet, verify closest existing ancestor directory
-            let mut ancestor = full_path.as_path();
-            while let Some(parent) = ancestor.parent() {
-                if parent.exists() {
-                    let canonical_parent = parent
-                        .canonicalize()
-                        .map_err(|e| ComputerError::Io(e.to_string()))?;
-                    if !canonical_parent.starts_with(&self.root) {
-                        return Err(ComputerError::PathEscape(relative.to_string()));
-                    }
-                    break;
+            result.push(part);
+            match fs::symlink_metadata(&result) {
+                Ok(m) if m.file_type().is_symlink() || !(m.is_dir() || m.is_file()) => {
+                    return Err(invalid())
                 }
-                ancestor = parent;
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(ComputerError::Io(e.to_string()))
+                }
+                _ => {}
             }
-            Ok(full_path)
         }
+        Ok(result)
     }
 
     /// Bound string to max lines and max bytes to prevent context window blowout.
@@ -299,9 +293,14 @@ impl Computer for LocalComputer {
     fn list_files(&self, path: &str) -> Result<String, ComputerError> {
         let directory = self.safe_resolve(path)?;
         let entries = fs::read_dir(directory).map_err(|e| ComputerError::Io(e.to_string()))?;
-        let names = entries.take(self.max_output_lines.saturating_add(1)).filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
-        if names.is_empty() { return Ok("Directory is empty.".into()); }
+        let names = entries
+            .take(self.max_output_lines.saturating_add(1))
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return Ok("Directory is empty.".into());
+        }
         Ok(self.bound_output(&names.join("\n")).0)
     }
     /// Reads a file within the sandbox, supporting 1-indexed start and end line ranges.
@@ -341,32 +340,40 @@ impl Computer for LocalComputer {
         };
 
         if !search_dir.exists() {
-            return Err(ComputerError::FileNotFound(
-                subpath.unwrap_or(".").to_string(),
-            ));
+            return Err(ComputerError::FileNotFound(subpath.unwrap_or(".").to_string()));
         }
 
         let mut matches = Vec::new();
+        let mut bytes = 0;
+        let mut visited = 0;
         let mut queue = vec![search_dir];
 
         // Breadth-first traversal of directory tree with early termination on output limit
         'search: while let Some(current) = queue.pop() {
             if let Ok(entries) = fs::read_dir(current) {
                 for entry in entries.flatten() {
+                    visited += 1;
+                    if visited > 4096 {
+                        matches.push("[TRUNCATED]".into());
+                        break 'search;
+                    }
                     let path = entry.path();
-                    if entry.file_type().map_or(true, |kind| kind.is_symlink()) { continue; }
+                    if entry.file_type().map_or(true, |kind| kind.is_symlink()) {
+                        continue;
+                    }
                     if path.is_dir() {
                         queue.push(path);
                     } else if path.is_file() {
                         if let Ok(content) = read_bounded_file(&path) {
                             for (line_idx, line) in content.lines().enumerate() {
                                 if line.contains(query) {
-                                    let rel = path
-                                        .strip_prefix(&self.root)
-                                        .unwrap_or(&path)
-                                        .display();
+                                    let rel =
+                                        path.strip_prefix(&self.root).unwrap_or(&path).display();
                                     matches.push(format!("{rel}:{}: {line}", line_idx + 1));
-                                    if matches.len() >= self.max_output_lines {
+                                    bytes += line.len();
+                                    if matches.len() > self.max_output_lines
+                                        || bytes > self.max_output_bytes
+                                    {
                                         break 'search;
                                     }
                                 }
@@ -392,19 +399,28 @@ impl Computer for LocalComputer {
     /// Instead, directly invokes `cargo test` and sanitizes the optional target filter
     /// to disallow shell operators (`;`, `&`, `|`, `-`).
     fn run_tests(&self, target: Option<&str>) -> Result<CommandOutput, ComputerError> {
-        self.run_tests_controlled(target, std::time::Duration::from_secs(60), &std::sync::atomic::AtomicBool::new(false))
+        self.run_tests_controlled(
+            target,
+            std::time::Duration::from_secs(60),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
     }
 
-    fn trusted_local_execution(&self) -> bool { true }
-
-    fn run_tests_controlled(&self, target: Option<&str>, timeout: std::time::Duration, cancel: &std::sync::atomic::AtomicBool) -> Result<CommandOutput, ComputerError> {
+    fn run_tests_controlled(
+        &self,
+        target: Option<&str>,
+        timeout: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<CommandOutput, ComputerError> {
         let mut cmd = Command::new("cargo");
-        cmd.arg("test");
+        cmd.args(["test", "--offline"]);
         cmd.current_dir(&self.root);
 
         if let Some(t) = target {
             // Sanitize target to ensure it is not an injected shell command or flag argument
-            if t.starts_with('-') || t.contains([';', '&', '|', '`', '$', '\n', '\r', '>', '<', '\\']) {
+            if t.starts_with('-')
+                || t.contains([';', '&', '|', '`', '$', '\n', '\r', '>', '<', '\\'])
+            {
                 return Err(ComputerError::CommandDisallowed(format!(
                     "Disallowed test target: {t}"
                 )));
@@ -413,9 +429,12 @@ impl Computer for LocalComputer {
         }
 
         let mut output = crate::process::execute(
-            &mut cmd, self.max_output_bytes, timeout.min(std::time::Duration::from_secs(60)),
+            &mut cmd,
+            self.max_output_bytes,
+            timeout.min(std::time::Duration::from_secs(60)),
             cancel,
-        ).map_err(|e| ComputerError::Io(e.to_string()))?;
+        )
+        .map_err(|e| ComputerError::Io(e.to_string()))?;
         let (stdout, a) = self.bound_output(&output.stdout);
         let (stderr, b) = self.bound_output(&output.stderr);
         output.stdout = stdout;
@@ -426,7 +445,9 @@ impl Computer for LocalComputer {
 
     /// Writes raw content to a file, creating any required parent directories automatically.
     fn write_file(&self, path: &str, content: &str) -> Result<(), ComputerError> {
-        if content.len() > MAX_FILE_BYTES { return Err(ComputerError::Io("write exceeds one MiB fixture limit".into())); }
+        if content.len() > MAX_FILE_BYTES {
+            return Err(ComputerError::Io("write exceeds one MiB fixture limit".into()));
+        }
         let resolved = self.safe_resolve(path)?;
         if let Some(parent) = resolved.parent() {
             fs::create_dir_all(parent).map_err(|e| ComputerError::Io(e.to_string()))?;
@@ -445,7 +466,12 @@ impl Computer for LocalComputer {
     /// - **Existence**: The target substring must exist in the file.
     /// - **Uniqueness**: The target substring must appear exactly once. If it appears multiple times,
     ///   the edit is rejected as ambiguous, forcing the model to provide more context.
-    fn edit_file(&self, path: &str, target: &str, replacement: &str) -> Result<String, ComputerError> {
+    fn edit_file(
+        &self,
+        path: &str,
+        target: &str,
+        replacement: &str,
+    ) -> Result<String, ComputerError> {
         let resolved = self.safe_resolve(path)?;
         if !resolved.is_file() {
             return Err(ComputerError::FileNotFound(path.to_string()));
@@ -453,28 +479,28 @@ impl Computer for LocalComputer {
 
         let content = read_bounded_file(&resolved)?;
 
+        if target.is_empty() {
+            return Err(ComputerError::Io("empty edit target".into()));
+        }
         let mut match_iter = content.match_indices(target);
         if match_iter.next().is_none() {
             return Err(ComputerError::Io(format!(
                 "Target string '{target}' not found in '{path}'"
             )));
         }
-        if match_iter.next().is_some() {
-            let total = 2 + match_iter.count();
+        if content.find(target) != content.rfind(target) {
             return Err(ComputerError::Io(format!(
-                "Ambiguous edit: target string '{target}' appears {total} times in '{path}'. Must be unique."
+                "Ambiguous edit: target string '{target}' appears multiple times in '{path}'. Must be unique."
             )));
         }
 
         let new_content = content.replacen(target, replacement, 1);
-        if new_content.len() > MAX_FILE_BYTES { return Err(ComputerError::Io("edit exceeds one MiB fixture limit".into())); }
+        if new_content.len() > MAX_FILE_BYTES {
+            return Err(ComputerError::Io("edit exceeds one MiB fixture limit".into()));
+        }
         fs::write(&resolved, new_content).map_err(|e| ComputerError::Io(e.to_string()))?;
 
-        Ok(format!(
-            "Successfully edited '{path}':\n- {}\n+ {}",
-            target.trim(),
-            replacement.trim()
-        ))
+        Ok(format!("Successfully edited '{path}':\n- {}\n+ {}", target.trim(), replacement.trim()))
     }
 
     fn root(&self) -> &Path {
@@ -482,35 +508,42 @@ impl Computer for LocalComputer {
     }
 }
 
-impl Computer for Box<dyn Computer> {
-    fn trusted_local_execution(&self) -> bool { (**self).trusted_local_execution() }
-    fn run_tests_controlled(&self, target:Option<&str>, timeout:std::time::Duration, cancel:&std::sync::atomic::AtomicBool) -> Result<CommandOutput,ComputerError> { (**self).run_tests_controlled(target,timeout,cancel) }
-    fn run_package_controlled(&self, args:&[String], timeout:std::time::Duration, cancel:&std::sync::atomic::AtomicBool) -> Result<CommandOutput,ComputerError> { (**self).run_package_controlled(args,timeout,cancel) }
-    fn list_files(&self,path:&str) -> Result<String,ComputerError> { (**self).list_files(path) }
-    fn root(&self) -> &Path { (**self).root() }
-    fn run_package(&self,args:&[String]) -> Result<CommandOutput,ComputerError> { (**self).run_package(args) }
-    fn read_file(&self,p:&str,s:Option<usize>,e:Option<usize>) -> Result<String,ComputerError> { (**self).read_file(p,s,e) }
-    fn search_text(&self,q:&str,p:Option<&str>) -> Result<String,ComputerError> { (**self).search_text(q,p) }
-    fn run_tests(&self,t:Option<&str>) -> Result<CommandOutput,ComputerError> { (**self).run_tests(t) }
-    fn write_file(&self,p:&str,c:&str) -> Result<(),ComputerError> { (**self).write_file(p,c) }
-    fn edit_file(&self,p:&str,t:&str,r:&str) -> Result<String,ComputerError> { (**self).edit_file(p,t,r) }
-}
-
 /// Applies controller deadline and cancellation to executable effects while
 /// preserving the backend's ordinary file operations.
-pub(crate) struct ControlledComputer<'a,C> {
-    pub inner: &'a C,
+pub(crate) struct ControlledComputer<'a> {
+    pub inner: &'a dyn Computer,
     pub timeout: std::time::Duration,
     pub cancel: &'a std::sync::atomic::AtomicBool,
 }
 
-impl<C: Computer> Computer for ControlledComputer<'_,C> {
-    fn root(&self) -> &Path { self.inner.root() }
-    fn list_files(&self,p:&str) -> Result<String,ComputerError> { self.inner.list_files(p) }
-    fn read_file(&self,p:&str,s:Option<usize>,e:Option<usize>) -> Result<String,ComputerError> { self.inner.read_file(p,s,e) }
-    fn search_text(&self,q:&str,p:Option<&str>) -> Result<String,ComputerError> { self.inner.search_text(q,p) }
-    fn run_tests(&self,t:Option<&str>) -> Result<CommandOutput,ComputerError> { self.inner.run_tests_controlled(t,self.timeout,self.cancel) }
-    fn run_package(&self,args:&[String]) -> Result<CommandOutput,ComputerError> { self.inner.run_package_controlled(args,self.timeout,self.cancel) }
-    fn write_file(&self,p:&str,c:&str) -> Result<(),ComputerError> { self.inner.write_file(p,c) }
-    fn edit_file(&self,p:&str,t:&str,r:&str) -> Result<String,ComputerError> { self.inner.edit_file(p,t,r) }
+impl Computer for ControlledComputer<'_> {
+    fn root(&self) -> &Path {
+        self.inner.root()
+    }
+    fn list_files(&self, p: &str) -> Result<String, ComputerError> {
+        self.inner.list_files(p)
+    }
+    fn read_file(
+        &self,
+        p: &str,
+        s: Option<usize>,
+        e: Option<usize>,
+    ) -> Result<String, ComputerError> {
+        self.inner.read_file(p, s, e)
+    }
+    fn search_text(&self, q: &str, p: Option<&str>) -> Result<String, ComputerError> {
+        self.inner.search_text(q, p)
+    }
+    fn run_tests(&self, t: Option<&str>) -> Result<CommandOutput, ComputerError> {
+        self.inner.run_tests_controlled(t, self.timeout, self.cancel)
+    }
+    fn run_package(&self, args: &[String]) -> Result<CommandOutput, ComputerError> {
+        self.inner.run_package_controlled(args, self.timeout, self.cancel)
+    }
+    fn write_file(&self, p: &str, c: &str) -> Result<(), ComputerError> {
+        self.inner.write_file(p, c)
+    }
+    fn edit_file(&self, p: &str, t: &str, r: &str) -> Result<String, ComputerError> {
+        self.inner.edit_file(p, t, r)
+    }
 }

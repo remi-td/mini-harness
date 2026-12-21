@@ -78,14 +78,8 @@ fn unresolved_effect_fails_closed() {
     let replayed = replay_session(&events).unwrap();
     assert_eq!(replayed.id, "preserved");
     assert_eq!(replayed.budget, session.budget);
-    let pending = events
-        .iter()
-        .position(|e| e.kind == EventKind::ToolCall)
-        .unwrap();
-    assert_eq!(
-        replay_session(&events[..=pending]).unwrap().status,
-        RunStatus::Failed
-    );
+    let pending = events.iter().position(|e| e.kind == EventKind::ToolCall).unwrap();
+    assert_eq!(replay_session(&events[..=pending]).unwrap().status, RunStatus::Failed);
     let mut invalid = events.clone();
     invalid.push(Event {
         id: invalid.len() as u64 + 1,
@@ -103,11 +97,7 @@ fn retained_package_rebuilds_and_frozen_child_cannot_publish() {
     let repo = dir.path().join("limbs");
     let mut store = LimbStore::open(&repo).unwrap();
     let revision = store.revision().unwrap();
-    let frozen = LimbPolicy {
-        revision: revision.clone(),
-        morph: false,
-        generated_code: false,
-    };
+    let frozen = LimbPolicy { revision: revision.clone(), morph: false, generated_code: false };
     let child = frozen.child(true, true);
     assert!(!child.morph);
     assert!(!child.generated_code);
@@ -132,10 +122,7 @@ fn retained_package_rebuilds_and_frozen_child_cannot_publish() {
         morph: true,
         generated_code: true,
     };
-    assert!(store
-        .publish(&stale, dir.path(), &[("10,15", "5")])
-        .unwrap_err()
-        .contains("conflict"));
+    assert!(store.publish(&stale, dir.path(), &[("10,15", "5")]).unwrap_err().contains("conflict"));
 }
 
 #[test]
@@ -150,11 +137,7 @@ fn parent_cancels_child_and_refunds_unused_reservation() {
     let computer = LocalComputer::new(dir.path().join("workspace")).unwrap();
     let mut store = JsonlStore::new(dir.path().join("parent.jsonl")).unwrap();
     let child = FakeModel::from_decisions(vec![
-        Decision::tool_call(
-            "w",
-            "write_file",
-            json!({"path":"result.txt","content":"unexpected"}),
-        ),
+        Decision::tool_call("w", "write_file", json!({"path":"result.txt","content":"unexpected"})),
         Decision::final_answer("done"),
     ])
     .with_delay(Duration::from_millis(300));
@@ -181,18 +164,10 @@ fn parent_cancels_child_and_refunds_unused_reservation() {
     assert_eq!(status, RunStatus::Completed);
     let child_events =
         JsonlStore::read_events(&dir.path().join("parent.children/child-1/events.jsonl")).unwrap();
-    assert!(!child_events
-        .iter()
-        .any(|event| event.kind == EventKind::ToolCall));
-    assert_eq!(
-        replay_session(&child_events).unwrap().status,
-        RunStatus::Failed
-    );
+    assert!(!child_events.iter().any(|event| event.kind == EventKind::ToolCall));
+    assert_eq!(replay_session(&child_events).unwrap().status, RunStatus::Failed);
     assert!(session.budget.max_steps >= 9);
-    assert_eq!(
-        replay_session(&session.events).unwrap().budget,
-        session.budget
-    );
+    assert_eq!(replay_session(&session.events).unwrap().budget, session.budget);
 }
 
 #[test]
@@ -208,18 +183,11 @@ fn remote_worker_protocol_uses_json_stdin() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(br#"{"op":"read","path":"notes"}"#)
-        .unwrap();
+    child.stdin.take().unwrap().write_all(br#"{"op":"read","path":"notes"}"#).unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     assert_eq!(
-        serde_json::from_slice::<Result<String, String>>(&output.stdout)
-            .unwrap()
-            .unwrap(),
+        serde_json::from_slice::<Result<String, String>>(&output.stdout).unwrap().unwrap(),
         "fixture"
     );
 }
@@ -230,12 +198,8 @@ fn journal_has_one_writer_and_rejects_bad_event_sequence() {
     let path = dir.path().join("journal.jsonl");
     let mut store = JsonlStore::new(&path).unwrap();
     assert!(JsonlStore::new(&path).is_err());
-    let wrong = Event {
-        id: 2,
-        timestamp_ms: 0,
-        kind: EventKind::Task,
-        payload: json!({"task":"wrong"}),
-    };
+    let wrong =
+        Event { id: 2, timestamp_ms: 0, kind: EventKind::Task, payload: json!({"task":"wrong"}) };
     assert!(store.append(&wrong).is_err());
     drop(store);
     assert!(JsonlStore::new(&path).is_ok());
@@ -255,18 +219,9 @@ fn context_selection_keeps_latest_observation_without_rewriting_history() {
         });
     }
     session.context_steps = Some(vec![1]);
-    let messages = build_messages(
-        &session,
-        &[],
-        &ContextConfig {
-            max_recent_turns: 2,
-        },
-    );
-    let view = messages
-        .iter()
-        .map(|message| message.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let messages = build_messages(&session, &[], &ContextConfig { max_recent_turns: 2 });
+    let view =
+        messages.iter().map(|message| message.content.as_str()).collect::<Vec<_>>().join("\n");
     assert!(view.contains("evidence-1"));
     assert!(view.contains("evidence-4"));
     assert!(!view.contains("evidence-2"));
@@ -289,28 +244,13 @@ fn compact_file_operations_and_search_enforce_workspace_rules() {
     let registry = ToolRegistry::new();
     let caps = HashSet::from([Capability::ReadFile, Capability::SearchText]);
     assert!(registry
-        .dispatch(
-            "file",
-            &json!({"op":"write","path":"new","content":"bad"}),
-            &caps,
-            &computer
-        )
+        .dispatch("file", &json!({"op":"write","path":"new","content":"bad"}), &caps, &computer)
         .is_err());
     assert!(registry
-        .dispatch(
-            "file",
-            &json!({"op":"read","path":"escape/outside"}),
-            &caps,
-            &computer
-        )
+        .dispatch("file", &json!({"op":"read","path":"escape/outside"}), &caps, &computer)
         .is_err());
     assert!(!registry
-        .dispatch(
-            "search",
-            &json!({"query":"hidden-needle"}),
-            &caps,
-            &computer
-        )
+        .dispatch("search", &json!({"query":"hidden-needle"}), &caps, &computer)
         .unwrap()
         .contains("outside"));
     assert!(computer.write_file("escape/new", "bad").is_err());
@@ -341,9 +281,7 @@ fn ambiguous_effect_stops_without_retry_even_if_terminal_record_is_missing() {
     assert_eq!(calls, 1);
     assert_eq!(status, RunStatus::Failed);
     assert_eq!(
-        replay_session(&session.events[..session.events.len() - 1])
-            .unwrap()
-            .status,
+        replay_session(&session.events[..session.events.len() - 1]).unwrap().status,
         RunStatus::Failed
     );
 }
@@ -373,15 +311,34 @@ fn native_tool_history_preserves_call_correlation() {
     let mut session = Session::new("native", "Read", 5);
     session.turns.push(mini_harness::types::Turn {
         step: 1,
-        decision: Decision::tool_call("native-1", "read_file", json!({"path":"notes.txt"})),
+        decision: Decision::tool_call("native-1", "file", json!({"op":"read","path":"notes.txt"})),
         observation: Some("evidence".into()),
     });
     let registry = ToolRegistry::new();
     let messages = build_messages(&session, registry.specs(), &ContextConfig::default());
-    assert_eq!(
-        messages[2].tool_calls.as_ref().unwrap()[0]["id"],
-        "native-1"
-    );
+    assert_eq!(messages[2].tool_calls.as_ref().unwrap()[0]["id"], "native-1");
     assert_eq!(messages[3].role, "tool");
     assert_eq!(messages[3].tool_call_id.as_deref(), Some("native-1"));
+}
+
+#[test]
+fn worker_requires_execution_permission_even_for_tests() {
+    use std::{io::Write, process::Stdio};
+    let root = tempfile::tempdir().unwrap();
+    for op in ["test", "run", "run_limb", "validate_limb"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mini-harness"))
+            .arg("worker")
+            .env("MINI_HARNESS_WORKSPACE", root.path())
+            .env_remove("MINI_HARNESS_RUN_GENERATED")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(child.stdin.take().unwrap(), "{}", json!({"op":op})).unwrap();
+        let reply = child.wait_with_output().unwrap();
+        assert!(reply.status.success());
+        let result: Result<serde_json::Value, String> =
+            serde_json::from_slice(&reply.stdout).unwrap();
+        assert!(result.unwrap_err().contains("permission denied"));
+    }
 }

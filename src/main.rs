@@ -481,7 +481,7 @@ fn run_live_task(
         &registry,
         &context_cfg,
         &mut store,
-        &computer,
+        computer.as_ref(),
         &granted_caps,
     );
     let total_elapsed = session_start.elapsed();
