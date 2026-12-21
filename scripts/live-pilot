@@ -127,7 +127,7 @@ def main():
         delegated = case / "delegated"
         delegated.mkdir()
         task = ("Spawn two independent child sessions. First writes alpha in result.txt and second writes beta in result.txt. "
-                "Use spawn arguments path=result.txt, expected=alpha for the first and path=result.txt, expected=beta for the second. " 
+                "Use spawn arguments path=result.txt, expected=alpha for the first and path=result.txt, expected=beta for the second. "
                 "The expected field must be the literal text, not a sentence. Reserve max_steps=4 for each child. Spawn both before joining. "
                 "Join the first with destination alpha.txt and the second with destination beta.txt; verify the files, then finish.")
         succeeded.append(run(["run",task,"--delegate","--workspace",str(delegated),"--max-steps","18","--model",MODEL],env,case/"delegate.log"))
