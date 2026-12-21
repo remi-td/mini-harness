@@ -53,10 +53,7 @@ fn test_missing_capability_rejected() {
     });
 
     let res = registry.dispatch("read_file", &args, &caps, &computer);
-    assert_eq!(
-        res.unwrap_err(),
-        ToolError::CapabilityMissing("read_file".to_string())
-    );
+    assert_eq!(res.unwrap_err(), ToolError::CapabilityMissing("read_file".to_string()));
 }
 
 /// Verifies that tool argument schemas are strictly enforced prior to execution.
@@ -121,12 +118,7 @@ fn test_normal_tool_output_is_bounded() {
     caps.insert(Capability::ReadFile);
 
     let res = registry
-        .dispatch(
-            "read_file",
-            &serde_json::json!({ "path": "large.txt" }),
-            &caps,
-            &computer,
-        )
+        .dispatch("read_file", &serde_json::json!({ "path": "large.txt" }), &caps, &computer)
         .unwrap();
 
     assert!(res.contains("[TRUNCATED]"));
@@ -151,10 +143,7 @@ fn test_write_file_creates_file_and_enforces_capability() {
         &caps,
         &computer,
     );
-    assert_eq!(
-        res.unwrap_err(),
-        ToolError::CapabilityMissing("write_file".to_string())
-    );
+    assert_eq!(res.unwrap_err(), ToolError::CapabilityMissing("write_file".to_string()));
 
     // 2. With WriteFile capability -> Success
     caps.insert(Capability::WriteFile);

@@ -62,12 +62,7 @@ pub struct PlanItem {
 impl PlanItem {
     /// Creates a new plan item with pending status and no initial acceptance criteria.
     pub fn new(id: impl Into<String>, title: impl Into<String>, status: ItemStatus) -> Self {
-        Self {
-            id: id.into(),
-            title: title.into(),
-            status,
-            acceptance: None,
-        }
+        Self { id: id.into(), title: title.into(), status, acceptance: None }
     }
 
     /// Attaches an explicit acceptance criterion to this plan milestone.
@@ -111,7 +106,8 @@ impl Plan {
                 ItemStatus::Blocked => "[!]",
                 ItemStatus::Failed => "[-]",
             };
-            let _ = writeln!(out, "  {} {}: {} ({:?})", status_icon, item.id, item.title, item.status);
+            let _ =
+                writeln!(out, "  {} {}: {} ({:?})", status_icon, item.id, item.title, item.status);
             if let Some(acc) = &item.acceptance {
                 let _ = writeln!(out, "      Criterion: {acc}");
             }

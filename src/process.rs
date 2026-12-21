@@ -41,16 +41,10 @@ pub fn execute_with_input(
     input: Option<&[u8]>,
 ) -> io::Result<CommandOutput> {
     if cancel.load(Ordering::Relaxed) || timeout.is_zero() {
-        return Err(io::Error::other(
-            "process cancelled or deadline elapsed before spawn",
-        ));
+        return Err(io::Error::other("process cancelled or deadline elapsed before spawn"));
     }
     command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -83,18 +77,10 @@ pub fn execute_with_input(
         // Terminate leftover processes holding the pipe open.
         kill_group(pid);
         let _ = writer.join();
-        let (stdout, a) = out
-            .join()
-            .map_err(|_| io::Error::other("stdout reader panicked"))??;
-        let (stderr, b) = err
-            .join()
-            .map_err(|_| io::Error::other("stderr reader panicked"))??;
+        let (stdout, a) = out.join().map_err(|_| io::Error::other("stdout reader panicked"))??;
+        let (stderr, b) = err.join().map_err(|_| io::Error::other("stderr reader panicked"))??;
         Ok(CommandOutput {
-            exit_code: if interrupted {
-                -1
-            } else {
-                status.code().unwrap_or(-1)
-            },
+            exit_code: if interrupted { -1 } else { status.code().unwrap_or(-1) },
             stdout,
             stderr,
             truncated: a || b,

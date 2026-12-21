@@ -256,35 +256,13 @@ impl LocalComputer {
     /// produce invalid or corrupted multi-byte characters. Operates with zero heap
     /// vector allocations.
     fn bound_output(&self, text: &str) -> (String, bool) {
-        let mut line_truncated = false;
-        let mut end_line_byte = text.len();
-
-        let mut newline_count = 0;
-        for (byte_pos, ch) in text.char_indices() {
-            if ch == '\n' {
-                newline_count += 1;
-                if newline_count == self.max_output_lines {
-                    end_line_byte = byte_pos;
-                    if byte_pos + 1 < text.len() {
-                        line_truncated = true;
-                    }
-                    break;
-                }
-            }
-        }
-
-        let slice = &text[..end_line_byte];
-
-        if slice.len() > self.max_output_bytes {
-            let mut end = self.max_output_bytes;
-            while end > 0 && !slice.is_char_boundary(end) {
-                end -= 1;
-            }
-            (format!("{}... [TRUNCATED]", &slice[..end]), true)
-        } else if line_truncated {
-            (format!("{slice}\n... [TRUNCATED]"), true)
+        let bytes = text.floor_char_boundary(self.max_output_bytes);
+        let lines = text.split_inclusive('\n').take(self.max_output_lines).map(str::len).sum();
+        let end = bytes.min(lines);
+        if end < text.len() {
+            (format!("{}... [TRUNCATED]", &text[..end]), true)
         } else {
-            (slice.to_string(), false)
+            (text.to_owned(), false)
         }
     }
 }
@@ -334,62 +312,45 @@ impl Computer for LocalComputer {
     /// Formats results as `relative_path:line_number: content` matching standard grep output.
     /// Halts early once output line limits are reached to conserve resources.
     fn search_text(&self, query: &str, subpath: Option<&str>) -> Result<String, ComputerError> {
-        let search_dir = match subpath {
-            Some(p) => self.safe_resolve(p)?,
-            None => self.root.clone(),
-        };
-
-        if !search_dir.exists() {
-            return Err(ComputerError::FileNotFound(subpath.unwrap_or(".").to_string()));
+        use std::fmt::Write;
+        let root = self.safe_resolve(subpath.unwrap_or("."))?;
+        if !root.exists() {
+            return Err(ComputerError::FileNotFound(root.display().to_string()));
         }
-
-        let mut matches = Vec::new();
-        let mut bytes = 0;
-        let mut visited = 0;
-        let mut queue = vec![search_dir];
-
-        // Breadth-first traversal of directory tree with early termination on output limit
-        'search: while let Some(current) = queue.pop() {
-            if let Ok(entries) = fs::read_dir(current) {
-                for entry in entries.flatten() {
-                    visited += 1;
-                    if visited > 4096 {
-                        matches.push("[TRUNCATED]".into());
-                        break 'search;
+        let mut stack = vec![root];
+        let mut output = String::new();
+        let mut remaining = 4096;
+        let mut matched = 0;
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                for entry in
+                    fs::read_dir(path).map_err(|e| ComputerError::Io(e.to_string()))?.flatten()
+                {
+                    if remaining == 0 {
+                        output.push_str("[TRUNCATED]");
+                        return Ok(self.bound_output(&output).0);
                     }
-                    let path = entry.path();
-                    if entry.file_type().map_or(true, |kind| kind.is_symlink()) {
-                        continue;
+                    remaining -= 1;
+                    if entry.file_type().is_ok_and(|t| t.is_file() || t.is_dir()) {
+                        stack.push(entry.path());
                     }
-                    if path.is_dir() {
-                        queue.push(path);
-                    } else if path.is_file() {
-                        if let Ok(content) = read_bounded_file(&path) {
-                            for (line_idx, line) in content.lines().enumerate() {
-                                if line.contains(query) {
-                                    let rel =
-                                        path.strip_prefix(&self.root).unwrap_or(&path).display();
-                                    matches.push(format!("{rel}:{}: {line}", line_idx + 1));
-                                    bytes += line.len();
-                                    if matches.len() > self.max_output_lines
-                                        || bytes > self.max_output_bytes
-                                    {
-                                        break 'search;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                }
+                continue;
+            }
+            let Ok(content) = read_bounded_file(&path) else { continue };
+            let rel = path.strip_prefix(&self.root).unwrap_or(&path).display();
+            for (i, line) in content.lines().enumerate().filter(|(_, l)| l.contains(query)) {
+                let _ = writeln!(output, "{rel}:{}: {line}", i + 1);
+                matched += 1;
+                if matched > self.max_output_lines || output.len() > self.max_output_bytes {
+                    return Ok(self.bound_output(&output).0);
                 }
             }
         }
-
-        if matches.is_empty() {
-            Ok(format!("No matches found for query: '{query}'"))
-        } else {
-            let (bounded, _) = self.bound_output(&matches.join("\n"));
-            Ok(bounded)
+        if output.is_empty() {
+            output.push_str("No matches found.");
         }
+        Ok(output)
     }
 
     /// Executes the test runner in the workspace root.

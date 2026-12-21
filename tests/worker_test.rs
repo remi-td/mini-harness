@@ -61,12 +61,7 @@ fn main() {{
     assert!(remote.read_file("../etc/passwd", None, None).is_err());
 
     // Test concurrent stream draining and the cap over real SSH.
-    remote
-        .write_file(
-            "src/main.rs",
-            r#"fn main(){ for _ in 0..100_000 {print!("x");} }"#,
-        )
-        .unwrap();
+    remote.write_file("src/main.rs", r#"fn main(){ for _ in 0..100_000 {print!("x");} }"#).unwrap();
     let output = remote.run_package(&[]).unwrap();
     assert_eq!(output.exit_code, 0);
     assert!(output.truncated);

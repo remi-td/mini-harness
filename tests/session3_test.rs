@@ -124,10 +124,7 @@ fn test_interrupted_session_resumption() {
         |_, _| Ok("Step 1 complete.".into()),
     );
     let mut events = original.events;
-    let end = events
-        .iter()
-        .position(|e| e.kind == EventKind::ToolResult)
-        .unwrap();
+    let end = events.iter().position(|e| e.kind == EventKind::ToolResult).unwrap();
     events.truncate(end + 1);
     let mut invalid = events.clone();
     invalid.push(Event {
@@ -184,8 +181,5 @@ fn test_interrupted_session_resumption() {
 
     assert_eq!(status, RunStatus::Completed);
     assert_eq!(resumed_session.turns.len(), 2);
-    assert!(matches!(
-        resumed_session.turns[1].decision,
-        Decision::Final { .. }
-    ));
+    assert!(matches!(resumed_session.turns[1].decision, Decision::Final { .. }));
 }

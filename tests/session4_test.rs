@@ -42,11 +42,15 @@ fn test_evidence_based_completion_rejects_unverified_final() {
     // Turn 3: Model claims Final again -> ACCEPTED!
     let decisions = vec![
         Decision::final_answer("All done, everything is healthy!"),
-        Decision::tool_call("e1", "edit_file", serde_json::json!({
-            "path": "status.py",
-            "target": "HEALTHY = False",
-            "replacement": "HEALTHY = True"
-        })),
+        Decision::tool_call(
+            "e1",
+            "edit_file",
+            serde_json::json!({
+                "path": "status.py",
+                "target": "HEALTHY = False",
+                "replacement": "HEALTHY = True"
+            }),
+        ),
         Decision::final_answer("Fixed and verified."),
     ];
 
