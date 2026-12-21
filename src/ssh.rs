@@ -30,6 +30,23 @@ impl SshComputer {
         Ok(Self { host })
     }
 
+    pub(crate) fn validate_candidate(
+        &self,
+        revision: &str,
+        expected: &[(&str, &str)],
+    ) -> Result<Value, ComputerError> {
+        self.call(json!({"op":"validate_limb","revision":revision,"expected":expected}))
+    }
+
+    pub(crate) fn run_revision(
+        &self,
+        revision: &str,
+        args: &[String],
+        hashes: &[String],
+    ) -> Result<Value, ComputerError> {
+        self.call(json!({"op":"run_limb","revision":revision,"args":args,"hashes":hashes}))
+    }
+
     fn call<T: serde::de::DeserializeOwned>(&self, request: Value) -> Result<T, ComputerError> {
         self.call_controlled(request, Duration::from_secs(75), &AtomicBool::new(false))
     }
@@ -42,8 +59,12 @@ impl SshComputer {
     ) -> Result<T, ComputerError> {
         request["timeout_ms"] = json!(timeout.min(Duration::from_secs(60)).as_millis());
         let bytes = serde_json::to_vec(&request).map_err(|e| ComputerError::Io(e.to_string()))?;
+        let mut ssh = Command::new("ssh");
+        if let Some(config) = std::env::var_os("MINI_HARNESS_SSH_CONFIG") {
+            ssh.arg("-F").arg(config);
+        }
         let output = execute_with_input(
-            Command::new("ssh").args([
+            ssh.args([
                 "-o",
                 "BatchMode=yes",
                 "-o",
@@ -155,6 +176,24 @@ pub fn worker() -> Result<(), String> {
                 .map_err(|e| e.to_string()),
             "search" => encode(computer.search_text(arg("query")?, request["path"].as_str())),
             "edit" => encode(computer.edit_file(arg("path")?, arg("target")?, arg("replacement")?)),
+            "validate_limb" | "run_limb" => {
+                if std::env::var("MINI_HARNESS_RUN_GENERATED").as_deref() != Ok("1") {
+                    return Err("worker package execution permission denied".into());
+                }
+                let revision = arg("revision")?;
+                if arg("op")? == "validate_limb" {
+                    let expected: Vec<(String, String)> =
+                        serde_json::from_value(request["expected"].clone())
+                            .map_err(|e| e.to_string())?;
+                    crate::limbs::validate_remote(computer.root(), revision, &expected)
+                } else {
+                    let args: Vec<String> = serde_json::from_value(request["args"].clone())
+                        .map_err(|e| e.to_string())?;
+                    let hashes: Vec<String> = serde_json::from_value(request["hashes"].clone())
+                        .map_err(|e| e.to_string())?;
+                    crate::limbs::execute_remote_revision(computer.root(), revision, &args, &hashes)
+                }
+            }
             "run" => {
                 let arguments: Vec<String> =
                     serde_json::from_value(request["args"].clone()).map_err(|e| e.to_string())?;

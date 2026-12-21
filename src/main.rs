@@ -95,6 +95,17 @@ enum Commands {
     Worker,
     /// Rebuild and invoke a trusted pinned reconciliation package.
     Invoke { repository: PathBuf, revision: String, input: String },
+    /// Develop and publish a reconciliation package on an isolated SSH worker.
+    Morph {
+        #[arg(long)]
+        durable: PathBuf,
+        #[arg(long)]
+        ssh: String,
+        #[arg(long, default_value_t=16)]
+        max_steps: usize,
+        #[arg(long)]
+        model: Option<String>,
+    },
     /// Use a pinned trusted package in a fresh restricted frozen session.
     Reuse {
         repository: PathBuf,
@@ -105,6 +116,9 @@ enum Commands {
         /// Separately authorize temporary generated code on this isolated SSH worker.
         #[arg(long)]
         scratch_ssh: Option<String>,
+        /// Rebuild the pinned package on an isolated SSH execution worker.
+        #[arg(long)]
+        execution_ssh: Option<String>,
         #[arg(long)]
         live: bool,
         #[arg(long)]
@@ -149,14 +163,21 @@ fn main() {
         Commands::Invoke { repository, revision, input } => {
             match mini_harness::limbs::invoke(&repository,&revision,input) { Ok(evidence) => println!("{evidence}"), Err(e) => { eprintln!("{e}"); std::process::exit(1); } }
         }
-        Commands::Reuse { repository, revision, input, journal, live, model, scratch_ssh } => {
+        Commands::Reuse { repository, revision, input, journal, live, model, scratch_ssh,execution_ssh } => {
             let decisions = vec![Decision::tool_call("run","run",serde_json::json!({"args":[input]})),Decision::final_answer("Reconciled")];
             let mut model = get_model(live,model,decisions);
+            if execution_ssh.is_some() && execution_ssh == scratch_ssh { eprintln!("Use separate execution and scratch workers"); std::process::exit(1); }
             let scratch = scratch_ssh.map(|host|mini_harness::ssh::SshComputer::new(host).expect("invalid SSH host"));
-            match mini_harness::limbs::reuse_with_scratch(&repository,&revision,&input,&mut model,&journal,scratch.as_ref()) {
+            let execution=execution_ssh.map(|host|mini_harness::ssh::SshComputer::new(host).expect("invalid SSH host"));
+            match mini_harness::limbs::reuse_on_computer(&repository,&revision,&input,&mut model,&journal,execution.as_ref(),scratch.as_ref()) {
                 Ok(evidence)=>println!("{evidence}"),
                 Err(error)=>{eprintln!("{error}");std::process::exit(1);}
             }
+        }
+        Commands::Morph {durable,ssh,max_steps,model} => {
+            let computer=mini_harness::ssh::SshComputer::new(ssh).expect("invalid SSH host");
+            let mut model=get_model(true,model,vec![]);
+            match mini_harness::limbs::develop_remote(&durable,&computer,&mut model,max_steps) {Ok(revision)=>println!("Published {revision}"),Err(e)=>{eprintln!("{e}");std::process::exit(1);}}
         }
         Commands::Eval => {
             println!("Running mini-harness benchmark evaluation...");

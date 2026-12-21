@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Run the bounded OpenRouter acceptance pilot using the repository's .env."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+MODEL = "deepseek/deepseek-v4.1-flash"
+STATE = ROOT / "misc" / "live-pilot"
+STATE.mkdir(parents=True, exist_ok=True)
+LEDGER = STATE / "ledger.jsonl"
+
+def env_file():
+    values = {}
+    for line in (ROOT / ".env").read_text().splitlines():
+        if line.strip() and not line.lstrip().startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip().strip('"\'')
+    return values
+
+def api(path, key):
+    request = urllib.request.Request(
+        "https://openrouter.ai/api/v1/" + path,
+        headers={"Authorization": "Bearer " + key},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.load(response)["data"]
+    except urllib.error.HTTPError as error:
+        body = json.load(error)
+        raise SystemExit(f"OpenRouter preflight: HTTP {error.code}: {body.get('error', {}).get('message', 'authentication failed')}")
+
+def run(args, env, log):
+    command = ["cargo", "run", "--locked", "--", *args]
+    with log.open("w") as stream:
+        result = subprocess.run(command, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT)
+    print(f"{args[0]}: exit {result.returncode} ({log})", flush=True)
+    return result.returncode == 0
+
+def ledger_summary():
+    records = [json.loads(line) for line in LEDGER.read_text().splitlines()] if LEDGER.exists() else []
+    reservations = [record for record in records if record["kind"] == "reservation"]
+    responses = [record for record in records if record["kind"] == "response"]
+    known = [record["usage"].get("cost") for record in responses if isinstance(record.get("usage"), dict)]
+    spent = sum(x for x in known if x is not None)
+    unresolved = len(reservations)-len([x for x in known if x is not None])
+    print(f"Returned costs: ${spent:.6f}; outstanding reservation: ${unresolved * .025:.3f}; {len(reservations)} total requests")
+
+def remote_checks(env, case):
+    succeeded = []
+    ssh_config = os.environ.get("MINI_HARNESS_SSH_CONFIG")
+    if not ssh_config:
+        raise SystemExit("Set MINI_HARNESS_SSH_CONFIG to the running isolated worker.")
+    if ssh_config:
+        task = ("Use the remote workspace only. Write Cargo.toml, Cargo.lock and src/main.rs for a dependency-free "
+                "Rust binary named pilot, version 0.1.0, edition 2021. Cargo.lock should have version = 4 "
+                "and the package pilot 0.1.0. The main program prints 42. Execute using run with empty args. "
+                "Once run returns exit_code 0 and stdout 42, immediately finish with a final answer.")
+        succeeded.append(run(["run",task,"--ssh","mini-harness-worker","--generated-code","--max-steps","12","--model",MODEL],env,case/"remote.log"))
+        response = subprocess.run(
+            ["ssh", "-F", ssh_config, "mini-harness-worker", "mini-harness worker"],
+            input=json.dumps({"op":"run","args":[]}), text=True, capture_output=True, timeout=70,
+        )
+        try:
+            observation = json.loads(response.stdout)["Ok"]
+            succeeded.append(response.returncode == 0 and observation["exit_code"] == 0 and observation["stdout"].strip() == "42")
+        except (KeyError, ValueError):
+            succeeded.append(False)
+    return succeeded
+
+def morph_checks(env, case):
+    if not os.environ.get("MINI_HARNESS_SSH_CONFIG"):
+        raise SystemExit("Set MINI_HARNESS_SSH_CONFIG to the running isolated worker.")
+    durable = case / "morph"
+    if "--resume-morph" in sys.argv:
+        durable = Path(sys.argv[sys.argv.index("--resume-morph")+1]).resolve()
+    if not run(["morph","--durable",str(durable),"--ssh","mini-harness-worker","--max-steps","18","--model",MODEL],env,case/"morph.log"):
+        return [False]
+    revision = subprocess.check_output(["git","--git-dir",str(durable/"limbs"),"rev-parse","HEAD"],text=True).strip()
+    subprocess.run([str(ROOT/"scripts/container-worker"),"stop"],check=True,cwd=ROOT)
+    subprocess.run([str(ROOT/"scripts/container-worker"),"start"],check=True,cwd=ROOT)
+    success = run(["reuse",str(durable/"limbs"),revision,"35,10","--journal",str(case/"frozen-remote.jsonl"),"--execution-ssh","mini-harness-worker","--live","--model",MODEL],env,case/"frozen-remote.log")
+    current = subprocess.check_output(["git","--git-dir",str(durable/"limbs"),"rev-parse","HEAD"],text=True).strip()
+    return [True,success,current==revision]
+
+def main():
+    key = env_file().get("OPENROUTER_API_KEY")
+    if not key:
+        raise SystemExit("OPENROUTER_API_KEY absent from .env")
+    account = api("key", key)
+    print(f"OpenRouter authenticated; remaining key limit: {account.get('limit_remaining')}")
+    models = api("models", key)
+    model = next((entry for entry in models if entry["id"] == MODEL), None)
+    if not model or float(model["pricing"]["prompt"]) > .2e-6 or float(model["pricing"]["completion"]) > .6e-6:
+        raise SystemExit("Selected model is unavailable or exceeds the paid pilot price ceiling")
+    if any(float(model["pricing"].get(field) or 0) > 0 for field in ("request", "image", "internal_reasoning")):
+        raise SystemExit("Selected model has unsupported extra charges")
+    env = dict(os.environ, OPENROUTER_API_KEY=key, MINI_HARNESS_PILOT_LEDGER=str(LEDGER))
+    case = Path(tempfile.mkdtemp(prefix="run-", dir=STATE))
+    succeeded = []
+    try:
+        if "--morph-only" in sys.argv or "--resume-morph" in sys.argv:
+            succeeded.extend(morph_checks(env,case))
+            print(f"Morph/frozen pilot passed {sum(succeeded)}/{len(succeeded)} checks; artifacts {case}")
+            return 0 if all(succeeded) else 1
+        if "--remote-only" in sys.argv:
+            succeeded.extend(remote_checks(env,case))
+            print(f"Remote pilot passed {sum(succeeded)}/{len(succeeded)} checks; artifacts {case}")
+            return 0 if all(succeeded) else 1
+        succeeded.append(run(["demo","1","--live","--model",MODEL],env,case/"loop.log"))
+        workspace = case / "workspace"
+        workspace.mkdir()
+        succeeded.append(run(["run","Write result.txt containing exactly 42, then read the file and finish.","--workspace",str(workspace),"--max-steps","5","--model",MODEL],env,case/"file.log"))
+        succeeded.append((workspace/"result.txt").is_file() and (workspace/"result.txt").read_text().strip()=="42")
+        durable = case / "retained"
+        if not run(["limbs","--durable",str(durable)],env,case/"retain.log"):
+            raise SystemExit("Offline retention setup failed")
+        revision = subprocess.check_output(["git","--git-dir",str(durable/"limbs"),"rev-parse","HEAD"],text=True).strip()
+        succeeded.append(run(["reuse",str(durable/"limbs"),revision,"30,10","--journal",str(case/"reuse.jsonl"),"--live","--model",MODEL],env,case/"reuse.log"))
+        if os.environ.get("MINI_HARNESS_SSH_CONFIG"):
+            succeeded.extend(remote_checks(env,case))
+        delegated = case / "delegated"
+        delegated.mkdir()
+        task = ("Spawn two independent child sessions. First writes alpha in result.txt and second writes beta in result.txt. "
+                "Use spawn arguments path=result.txt, expected=alpha for the first and path=result.txt, expected=beta for the second. " 
+                "The expected field must be the literal text, not a sentence. Reserve max_steps=4 for each child. Spawn both before joining. "
+                "Join the first with destination alpha.txt and the second with destination beta.txt; verify the files, then finish.")
+        succeeded.append(run(["run",task,"--delegate","--workspace",str(delegated),"--max-steps","18","--model",MODEL],env,case/"delegate.log"))
+        succeeded.append(all((delegated / filename).is_file() and (delegated / filename).read_text().strip() == expected
+                             for filename, expected in (("alpha.txt","alpha"),("beta.txt","beta"))))
+        print(f"Pilot passed {sum(succeeded)}/{len(succeeded)} checks; artifacts {case}")
+    finally:
+        ledger_summary()
+    return 0 if all(succeeded) else 1
+
+if __name__ == "__main__":
+    sys.exit(main())

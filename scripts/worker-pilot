@@ -1,0 +1,28 @@
+#!/bin/sh
+# Build the isolated worker, retain a fixture, verify on two disposable workers.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$repo"
+state=${MINI_HARNESS_WORKER_STATE:-"$repo/misc/container-worker"}
+export MINI_HARNESS_WORKER_STATE="$state"
+mkdir -p "$state"
+run=$(mktemp -d "$state/pilot.XXXXXX")
+scripts/container-worker build
+cargo run --locked -- limbs --durable "$run"
+export MINI_HARNESS_PILOT_REPOSITORY="$run/limbs"
+MINI_HARNESS_PILOT_REVISION=$(git --git-dir="$run/limbs" rev-parse HEAD)
+export MINI_HARNESS_PILOT_REVISION
+export MINI_HARNESS_SSH_CONFIG="$state/ssh_config"
+# Refuse to replace an unrelated existing container.
+name=${MINI_HARNESS_WORKER_NAME:-mini-harness-worker}
+if docker container inspect "$name" >/dev/null 2>&1; then
+    echo "Worker already exists; stop it first." >&2
+    exit 1
+fi
+trap 'scripts/container-worker stop' EXIT
+scripts/container-worker start
+cargo test --locked --test worker_test -- --ignored --nocapture
+scripts/container-worker stop
+scripts/container-worker start
+cargo test --locked --test worker_test -- --ignored --nocapture
+printf 'Retained pilot evidence: %s\n' "$run"

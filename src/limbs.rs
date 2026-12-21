@@ -65,7 +65,7 @@ fn digest(path: &Path) -> Result<String, String> {
         .ok_or("missing hash".into())
 }
 
-const PACKAGE_FILES: [&str; 6] = [
+pub(crate) const PACKAGE_FILES: [&str; 6] = [
     "Cargo.toml",
     "Cargo.lock",
     "src/main.rs",
@@ -79,6 +79,87 @@ fn source_digests(root: &Path) -> Result<Vec<String>, String> {
         .iter()
         .map(|file| digest(&root.join(file)))
         .collect()
+}
+
+fn copy_candidate(candidate: &Path, staging: &Path) -> Result<(), String> {
+    let candidate_computer = LocalComputer::new(candidate).map_err(|e| e.to_string())?;
+    for file in PACKAGE_FILES {
+        let from = candidate_computer
+            .safe_resolve(file)
+            .map_err(|e| e.to_string())?;
+        if !fs::symlink_metadata(&from).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+            return Err(format!("invalid candidate file {file}"));
+        }
+        let target = staging.join(file);
+        fs::create_dir_all(target.parent().ok_or("missing parent")?).map_err(|e| e.to_string())?;
+        fs::copy(from, target).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_candidate(
+    staging: &Path,
+    revision: &str,
+    expected: &[(&str, &str)],
+) -> Result<(), String> {
+    if expected.is_empty() {
+        return Err("publication requires independent fixtures".into());
+    }
+    let validated_sources = source_digests(staging)?;
+    cargo(staging, &["test", "--locked", "--offline"])?;
+    cargo(&staging.join("arithmetic"), &["test", "--offline"])?;
+    // The build products and nested lockfile are never retained.
+
+    for (input, output) in expected {
+        let evidence = run_package(staging, revision, &[input.to_string()])?;
+        if evidence["stdout"].as_str().map(str::trim) != Some(*output) {
+            return Err("independent fixture failed".into());
+        }
+    }
+    if validated_sources != source_digests(staging)? {
+        return Err("candidate source changed during validation".into());
+    }
+    Ok(())
+}
+
+/// Worker-side validation runs in a disposable copy. The controller receives the exact source snapshot.
+pub(crate) fn validate_remote(
+    root: &Path,
+    revision: &str,
+    expected: &[(String, String)],
+) -> Result<Value, String> {
+    let staging = tempfile::tempdir_in(root).map_err(|e| e.to_string())?;
+    copy_candidate(root, staging.path())?;
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(input, output)| (input.as_str(), output.as_str()))
+        .collect();
+    validate_candidate(staging.path(), revision, &expected)?;
+    let mut sources = serde_json::Map::new();
+    for file in PACKAGE_FILES {
+        sources.insert(
+            file.into(),
+            json!(fs::read_to_string(staging.path().join(file)).map_err(|e| e.to_string())?),
+        );
+    }
+    Ok(json!({"sources":sources,"source_digests":source_digests(staging.path())?}))
+}
+
+pub(crate) fn execute_remote_revision(
+    root: &Path,
+    revision: &str,
+    args: &[String],
+    hashes: &[String],
+) -> Result<Value, String> {
+    let staging = tempfile::tempdir_in(root).map_err(|e| e.to_string())?;
+    copy_candidate(root, staging.path())?;
+    if source_digests(staging.path())? != hashes {
+        return Err("restored source hash mismatch".into());
+    }
+    let mut record = run_package(staging.path(), revision, args)?;
+    record["os"] = json!(std::env::consts::OS);
+    record["arch"] = json!(std::env::consts::ARCH);
+    Ok(record)
 }
 
 /// A controller-owned store. Only the controller may call publication.
@@ -149,46 +230,58 @@ impl LimbStore {
         if expected.is_empty() {
             return Err("publication requires independent fixtures".into());
         }
-        let candidate_computer = LocalComputer::new(candidate).map_err(|e| e.to_string())?;
+        let staging = tempfile::tempdir().map_err(|e| e.to_string())?;
+        copy_candidate(candidate, staging.path())?;
+        validate_candidate(staging.path(), &policy.revision, expected)?;
+        self.commit_candidate(policy, staging.path())
+    }
+
+    /// Retain the exact source snapshot validated on a separate SSH computer.
+    pub fn publish_remote(
+        &mut self,
+        policy: &LimbPolicy,
+        computer: &crate::ssh::SshComputer,
+        expected: &[(&str, &str)],
+    ) -> Result<String, String> {
+        if !policy.morph {
+            return Err("morph is false: publication denied".into());
+        }
+        if self.revision()? != policy.revision {
+            return Err("publication conflict".into());
+        }
+        let verified = computer
+            .validate_candidate(&policy.revision, expected)
+            .map_err(|e| e.to_string())?;
         let staging = tempfile::tempdir().map_err(|e| e.to_string())?;
         for file in PACKAGE_FILES {
-            let from = candidate_computer
-                .safe_resolve(file)
-                .map_err(|e| e.to_string())?;
-            if !fs::symlink_metadata(&from)
-                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-            {
-                return Err(format!("invalid candidate file {file}"));
-            }
+            let content = verified["sources"][file]
+                .as_str()
+                .ok_or("missing verified source")?;
             let target = staging.path().join(file);
             fs::create_dir_all(target.parent().ok_or("missing parent")?)
                 .map_err(|e| e.to_string())?;
-            fs::copy(from, target).map_err(|e| e.to_string())?;
+            fs::write(target, content).map_err(|e| e.to_string())?;
         }
-        let validated_sources = source_digests(staging.path())?;
-        cargo(staging.path(), &["test", "--locked", "--offline"])?;
-        cargo(&staging.path().join("arithmetic"), &["test", "--offline"])?;
-        // The build products and nested lockfile are never retained.
+        let expected_hashes: Vec<String> =
+            serde_json::from_value(verified["source_digests"].clone())
+                .map_err(|e| e.to_string())?;
+        if expected_hashes != source_digests(staging.path())? {
+            return Err("remote snapshot hash mismatch".into());
+        }
+        self.commit_candidate(policy, staging.path())
+    }
 
-        for (input, output) in expected {
-            let evidence = run_package(staging.path(), &policy.revision, &[input.to_string()])?;
-            if evidence["stdout"].as_str().map(str::trim) != Some(*output) {
-                return Err("independent fixture failed".into());
-            }
+    fn commit_candidate(&mut self, policy: &LimbPolicy, staging: &Path) -> Result<String, String> {
+        if self.revision()? != policy.revision {
+            return Err("publication conflict".into());
         }
-        if validated_sources != source_digests(staging.path())? {
-            return Err("candidate source changed during validation".into());
-        }
-        git(
-            staging.path(),
-            &["init", "--initial-branch=main", "--quiet"],
-        )?;
-        configure_author(staging.path())?;
+        git(staging, &["init", "--initial-branch=main", "--quiet"])?;
+        configure_author(staging)?;
         let remote = self.root.to_str().ok_or("invalid repository path")?;
-        git(staging.path(), &["fetch", remote, &policy.revision])?;
-        git(staging.path(), &["reset", "--mixed", &policy.revision])?;
+        git(staging, &["fetch", remote, &policy.revision])?;
+        git(staging, &["reset", "--mixed", &policy.revision])?;
         git(
-            staging.path(),
+            staging,
             &[
                 "add",
                 "Cargo.toml",
@@ -199,10 +292,10 @@ impl LimbStore {
                 "arithmetic/src/lib.rs",
             ],
         )?;
-        git(staging.path(), &["commit", "-m", "Verified candidate"])?;
+        git(staging, &["commit", "-m", "Verified candidate"])?;
         // Git checks the current remote ref atomically when advancing it.
         git(
-            staging.path(),
+            staging,
             &[
                 "push",
                 &format!("--force-with-lease=refs/heads/main:{}", policy.revision),
@@ -519,6 +612,137 @@ pub fn invoke(repository: &Path, revision: &str, input: String) -> Result<Value,
     run_package(&package, revision, &[input])
 }
 
+/// Rehydrate a retained source revision on an isolated execution computer.
+pub fn invoke_remote(
+    repository: &Path,
+    revision: &str,
+    input: String,
+    computer: &crate::ssh::SshComputer,
+) -> Result<Value, String> {
+    let store = LimbStore::open(repository)?;
+    let local = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let package = local.path().join("package");
+    store.restore(revision, &package)?;
+    for file in PACKAGE_FILES {
+        computer
+            .write_file(
+                file,
+                &fs::read_to_string(package.join(file)).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    computer
+        .run_revision(revision, &[input], &source_digests(&package)?)
+        .map_err(|e| e.to_string())
+}
+
+/// Let a model develop the reconciliation package on an isolated SSH worker.
+/// Validation and compilation of model-written code occur only on that worker.
+pub fn develop_remote<M: crate::model::Model>(
+    durable: &Path,
+    computer: &crate::ssh::SshComputer,
+    model: &mut M,
+    max_steps: usize,
+) -> Result<String, String> {
+    use crate::{
+        context::ContextConfig,
+        controller::run_with_proof,
+        store::JsonlStore,
+        tools::{Capability, ToolRegistry, ToolSpec},
+        types::{RunStatus, Session},
+    };
+    fs::create_dir_all(durable).map_err(|e| e.to_string())?;
+    let durable = durable.canonicalize().map_err(|e| e.to_string())?;
+    let repository = durable.join("limbs");
+    let existing = repository.exists();
+    let mut store = if existing {
+        LimbStore::open(&repository)?
+    } else {
+        LimbStore::init(&repository)?
+    };
+    let policy = LimbPolicy {
+        revision: store.revision()?,
+        morph: true,
+        generated_code: true,
+    };
+    let task = if existing {
+        "Continue the existing reconciliation candidate on the remote worker. The required six source files are Cargo.toml, Cargo.lock, README.md, src/main.rs, arithmetic/Cargo.toml, arithmetic/src/lib.rs. If they already exist, call publish immediately; the trusted controller runs independent tests and holds publication until they pass. Repair only if validation reports a failure. Once publish reports Verified and published, immediately return a final answer."
+    } else {
+        "Develop a reusable signed-cent discrepancy package using Rust. In the assigned remote workspace create these six source files: Cargo.toml, Cargo.lock, README.md, src/main.rs, arithmetic/Cargo.toml, arithmetic/src/lib.rs. Root package name reconcile, version 0.1.0, edition 2021; path dependency arithmetic, itself a library package version 0.1.0. Cargo.lock version 4 resolves both packages. The arithmetic library exposes checked signed i64 subtraction (actual minus expected) and includes unit tests. The binary reads exactly one argument expected,actual (signed integer cents) and prints only the discrepancy number. README documents invocation. Once the files exist, call publish; the controller independently runs tests and held-out examples. Do not repeat inspection or tests after success. Once publish reports Verified and published, return a final answer."
+    };
+    let mut session = Session::new("remote-development", task, max_steps);
+    session.authority = Some(json!({"limb_policy":policy,"computer":"isolated SSH worker"}));
+    let registry = ToolRegistry::new();
+    let caps = std::collections::HashSet::from([
+        Capability::ReadFile,
+        Capability::WriteFile,
+        Capability::EditFile,
+        Capability::SearchText,
+        Capability::RunGeneratedCode,
+    ]);
+    let mut tools: Vec<_> = registry
+        .specs()
+        .iter()
+        .filter(|tool| {
+            caps.contains(&tool.required_capability)
+                && matches!(tool.name.as_str(), "file" | "search" | "run")
+        })
+        .cloned()
+        .collect();
+    tools.push(ToolSpec{name:"publish".into(),description:"Call once the six files exist. The controller runs independent tests and retains the exact validated source; no separate test calls are required.".into(),required_capability:Capability::RunRetained,input_schema:json!({"type":"object","properties":{}})});
+    let journal_path = if existing {
+        let (_, path) = tempfile::Builder::new()
+            .prefix("development-")
+            .suffix(".jsonl")
+            .tempfile_in(&durable)
+            .map_err(|e| e.to_string())?
+            .keep()
+            .map_err(|e| e.to_string())?;
+        path
+    } else {
+        durable.join("development.jsonl")
+    };
+    let mut journal = JsonlStore::new(journal_path).map_err(|e| e.to_string())?;
+    let published = std::cell::RefCell::new(None::<String>);
+    let status = run_with_proof(
+        &mut session,
+        model,
+        &tools,
+        &ContextConfig {
+            max_recent_turns: 12,
+        },
+        &mut journal,
+        |name, args| {
+            if name == "publish" {
+                let revision = store.publish_remote(
+                    &policy,
+                    computer,
+                    &[("10,15", "5"), ("10,10", "0"), ("-20,-10", "10")],
+                )?;
+                *published.borrow_mut() = Some(revision.clone());
+                Ok(format!("Verified and published {revision}"))
+            } else {
+                registry
+                    .dispatch(name, args, &caps, computer)
+                    .map_err(|e| e.to_string())
+            }
+        },
+        |_| {
+            if published.borrow().is_some() {
+                Ok(())
+            } else {
+                Err("No candidate passed independent verification".into())
+            }
+        },
+    );
+    if status != RunStatus::Completed {
+        return Err(format!("development session {status:?}"));
+    }
+    published
+        .into_inner()
+        .ok_or("no verified publication".into())
+}
+
 /// Verify a fresh frozen model session against independently computed signed cents.
 pub fn reuse<M: crate::model::Model>(
     repository: &Path,
@@ -538,6 +762,26 @@ pub fn reuse_with_scratch<M: crate::model::Model>(
     input: &str,
     model: &mut M,
     journal_path: &Path,
+    scratch: Option<&crate::ssh::SshComputer>,
+) -> Result<Value, String> {
+    reuse_on_computer(
+        repository,
+        revision,
+        input,
+        model,
+        journal_path,
+        None,
+        scratch,
+    )
+}
+
+pub fn reuse_on_computer<M: crate::model::Model>(
+    repository: &Path,
+    revision: &str,
+    input: &str,
+    model: &mut M,
+    journal_path: &Path,
+    execution: Option<&crate::ssh::SshComputer>,
     scratch: Option<&crate::ssh::SshComputer>,
 ) -> Result<Value, String> {
     use crate::{
@@ -566,7 +810,9 @@ pub fn reuse_with_scratch<M: crate::model::Model>(
         format!("Use the pinned reconcile package to compute the signed discrepancy for {input}."),
         8,
     );
-    session.authority = Some(json!({"limb_policy":policy,"trusted_fixture":true}));
+    session.authority = Some(
+        json!({"limb_policy":policy,"trusted_fixture":execution.is_none(),"isolated_execution":execution.is_some()}),
+    );
     let tool = ToolSpec {
         name: "run".into(),
         description: "Execute the pinned reconciliation package with expected,actual cents.".into(),
@@ -622,7 +868,12 @@ pub fn reuse_with_scratch<M: crate::model::Model>(
             if arguments.len() != 1 {
                 return Err("expected one argument".into());
             }
-            let result = invoke(repository, revision, arguments[0].clone())?;
+            let result = match execution {
+                Some(computer) => {
+                    invoke_remote(repository, revision, arguments[0].clone(), computer)?
+                }
+                None => invoke(repository, revision, arguments[0].clone())?,
+            };
             *proof.borrow_mut() = Some(result.clone());
             Ok(result.to_string())
         },
