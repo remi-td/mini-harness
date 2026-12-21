@@ -347,3 +347,41 @@ fn ambiguous_effect_stops_without_retry_even_if_terminal_record_is_missing() {
         RunStatus::Failed
     );
 }
+
+#[test]
+fn native_provider_envelope_with_code_fences_decodes_without_touching_reasoning() {
+    let envelope = json!({
+        "role":"assistant",
+        "content":null,
+        "reasoning":"Prepare manifest.\n```toml\n[package]\n```",
+        "tool_calls":[{"id":"native-1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"Cargo.toml\",\"content\":\"[package]\"}"}}]
+    });
+    let decision = parse_decision(&envelope.to_string()).unwrap();
+    assert_eq!(
+        decision,
+        Decision::tool_call(
+            "native-1",
+            "write_file",
+            json!({"path":"Cargo.toml","content":"[package]"})
+        )
+    );
+}
+
+#[test]
+fn native_tool_history_preserves_call_correlation() {
+    use mini_harness::tools::ToolRegistry;
+    let mut session = Session::new("native", "Read", 5);
+    session.turns.push(mini_harness::types::Turn {
+        step: 1,
+        decision: Decision::tool_call("native-1", "read_file", json!({"path":"notes.txt"})),
+        observation: Some("evidence".into()),
+    });
+    let registry = ToolRegistry::new();
+    let messages = build_messages(&session, registry.specs(), &ContextConfig::default());
+    assert_eq!(
+        messages[2].tool_calls.as_ref().unwrap()[0]["id"],
+        "native-1"
+    );
+    assert_eq!(messages[3].role, "tool");
+    assert_eq!(messages[3].tool_call_id.as_deref(), Some("native-1"));
+}

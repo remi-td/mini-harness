@@ -178,20 +178,48 @@ pub fn build_messages(session: &Session, tools: &[ToolSpec], config: &ContextCon
         let _ = writeln!(system, "{}: {}\nSchema: {}",tool.name,tool.description,tool.input_schema);
     }
     let mut messages = vec![
-        Message { role: "system".into(), content: system },
-        Message { role: "user".into(), content: format!("Objective: {}. Recorded turns: {}.", session.task, session.turns.len()) },
+        Message::text("system",system),
+        Message::text("user",format!("Objective: {}. Recorded turns: {}.", session.task, session.turns.len())),
     ];
     if let Some(plan) = &session.plan {
-        messages.push(Message { role: "user".into(), content: format!("Current model-proposed plan: {}",plan.render_summary().chars().take(4096).collect::<String>()) });
+        messages.push(Message::text("user",format!("Current model-proposed plan: {}",plan.render_summary().chars().take(4096).collect::<String>())));
     }
     let selected: Vec<_> = match &session.context_steps {
         Some(steps) => session.turns.iter().filter(|turn| steps.contains(&turn.step) || session.turns.last().is_some_and(|latest| latest.step == turn.step)).rev().take(config.max_recent_turns).collect(),
         None => session.turns.iter().rev().take(config.max_recent_turns).collect(),
     };
+    // Keep a small action index when older detailed observations leave the window.
+    // The model can still identify its prior work and explicitly select an older turn.
+    let mut index = String::new();
+    for turn in session.turns.iter().rev().take(16).rev() {
+        if selected.iter().any(|selected| selected.step == turn.step) { continue; }
+        match &turn.decision {
+            Decision::ToolCall {name,arguments,..} => {
+                let args = arguments.to_string();
+                let _ = writeln!(index,"Step {}: {}({}); observation: {}",turn.step,name,args.chars().take(100).collect::<String>(),if session.context_steps.is_some() { String::new() } else {turn.observation.as_deref().unwrap_or("").chars().take(100).collect::<String>()});
+            }
+            Decision::Final {..} => {}
+        }
+    }
+    if !index.is_empty() {
+        messages.push(Message::text("user",format!("Earlier recorded actions (untrusted summaries):\n{}",index.chars().take(3000).collect::<String>())));
+    }
     for turn in selected.into_iter().rev() {
-        messages.push(Message { role: "assistant".into(), content: serde_json::to_string(&turn.decision).expect("serializable decision").chars().take(4096).collect() });
+        if let (Decision::ToolCall {call_id,name,arguments}, Some(obs)) = (&turn.decision,&turn.observation) {
+            let encoded_args = arguments.to_string();
+            if tools.iter().any(|tool| &tool.name == name) && encoded_args.len() <= 4096 {
+                let mut call = Message::text("assistant","");
+                call.tool_calls = Some(serde_json::json!([{"id":call_id,"type":"function","function":{"name":name,"arguments":encoded_args}}]));
+                messages.push(call);
+                let mut result = Message::text("tool",format!("Untrusted observation: {}",obs.chars().take(4096).collect::<String>()));
+                result.tool_call_id=Some(call_id.clone());
+                messages.push(result);
+                continue;
+            }
+        }
+        messages.push(Message::text("assistant",serde_json::to_string(&turn.decision).expect("serializable decision").chars().take(4096).collect::<String>()));
         if let Some(obs) = &turn.observation {
-            messages.push(Message { role: "user".into(), content: format!("Untrusted observation at step {}: {}", turn.step, obs.chars().take(4096).collect::<String>()) });
+            messages.push(Message::text("user",format!("Untrusted observation at step {}: {}", turn.step, obs.chars().take(4096).collect::<String>())));
         }
     }
     // With no native tools, the compatibility adapter needs the decision schema.

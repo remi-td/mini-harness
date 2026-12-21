@@ -292,6 +292,7 @@ impl Computer for LocalComputer {
         let entries = fs::read_dir(directory).map_err(|e| ComputerError::Io(e.to_string()))?;
         let names = entries.take(self.max_output_lines.saturating_add(1)).filter_map(Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        if names.is_empty() { return Ok("Directory is empty.".into()); }
         Ok(self.bound_output(&names.join("\n")).0)
     }
     /// Reads a file within the sandbox, supporting 1-indexed start and end line ranges.

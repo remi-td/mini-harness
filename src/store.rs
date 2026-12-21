@@ -82,6 +82,14 @@ pub struct JsonlStore {
     failed: bool,
 }
 
+impl Drop for JsonlStore {
+    fn drop(&mut self) {
+        // Release immediately even if a concurrent subprocess temporarily inherited
+        // the descriptor between fork and exec.
+        let _ = self.writer.unlock();
+    }
+}
+
 impl JsonlStore {
     /// Opens or creates a JSONL log file at the specified path.
     ///

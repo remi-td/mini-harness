@@ -50,12 +50,24 @@ impl std::error::Error for ModelError {}
 pub struct Message {
     pub role: String,
     pub content: String,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub tool_calls: Option<serde_json::Value>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+impl Message {
+    pub fn text(role: &str, content: impl Into<String>) -> Self {
+        Self {role:role.into(),content:content.into(),tool_calls:None,tool_call_id:None}
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Usage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    pub generation_id: Option<String>,
+    pub provider: Option<String>,
 }
 
 pub struct Completion {
@@ -126,8 +138,32 @@ pub fn load_env() {
 /// 3. **Schema Normalization**: If the model emitted a valid JSON object with slightly divergent keys
 ///    (such as OpenAI-style `tool_calls` arrays, or omitted `"type": "tool_call"`), normalizes them
 ///    into the canonical [`Decision`] enum.
+fn decode_native_call(message: &serde_json::Value) -> Result<Decision,ModelError> {
+    let calls = &message["tool_calls"];
+    let calls = calls.as_array().filter(|calls| calls.len() == 1)
+        .ok_or_else(|| ModelError::MalformedOutput("Expected exactly one native tool call".into()))?;
+    let call = &calls[0];
+    let call_id = call["id"].as_str().filter(|id|!id.is_empty())
+        .ok_or_else(|| ModelError::MalformedOutput("Native call is missing an ID".into()))?;
+    let function = call.get("function").unwrap_or(call);
+    let name = function["name"].as_str().filter(|name|!name.is_empty())
+        .ok_or_else(|| ModelError::MalformedOutput("Native call is missing a name".into()))?;
+    let arguments = match &function["arguments"] {
+        serde_json::Value::String(raw) => serde_json::from_str(raw)
+            .map_err(|e| ModelError::MalformedOutput(format!("Invalid native arguments: {e}")))?,
+        value => value.clone(),
+    };
+    if !arguments.is_object() {
+        return Err(ModelError::MalformedOutput("Native arguments must be an object".into()));
+    }
+    Ok(Decision::tool_call(call_id,name,arguments))
+}
+
 pub fn parse_decision(raw: &str) -> Result<Decision, ModelError> {
     let trimmed = raw.trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if value.get("tool_calls").is_some() { return decode_native_call(&value); }
+    }
 
     // Stage 1: Direct parse attempt if clean JSON
     if let Ok(d) = serde_json::from_str::<Decision>(trimmed) {
@@ -158,24 +194,8 @@ pub fn parse_decision(raw: &str) -> Result<Decision, ModelError> {
     // Stage 3: Parse as generic JSON Value and normalize common LLM schema variations
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
         // OpenAI-style tool_calls: [{"function": {"name": "...", "arguments": "{...}"}}]
-        if let Some(calls) = val.get("tool_calls") {
-            let calls = calls.as_array().filter(|calls| calls.len() == 1)
-                .ok_or_else(|| ModelError::MalformedOutput("Expected exactly one native tool call".into()))?;
-            let call = &calls[0];
-            let call_id = call["id"].as_str().filter(|id|!id.is_empty())
-                .ok_or_else(|| ModelError::MalformedOutput("Native call is missing an ID".into()))?;
-            let function = call.get("function").unwrap_or(call);
-            let name = function["name"].as_str().filter(|name|!name.is_empty())
-                .ok_or_else(|| ModelError::MalformedOutput("Native call is missing a name".into()))?;
-            let arguments = match &function["arguments"] {
-                serde_json::Value::String(raw) => serde_json::from_str(raw)
-                    .map_err(|e| ModelError::MalformedOutput(format!("Invalid native arguments: {e}")))?,
-                value => value.clone(),
-            };
-            if !arguments.is_object() {
-                return Err(ModelError::MalformedOutput("Native arguments must be an object".into()));
-            }
-            return Ok(Decision::tool_call(call_id,name,arguments));
+        if val.get("tool_calls").is_some() {
+            return decode_native_call(&val);
         }
 
         // Implicit tool_call omitting "type": "tool_call"
@@ -259,6 +279,7 @@ pub struct OpenRouterModel {
     api_key: String,
     model: String,
     base_url: String,
+    reasoning: std::collections::HashMap<String,serde_json::Value>,
 }
 
 impl OpenRouterModel {
@@ -271,6 +292,7 @@ impl OpenRouterModel {
             api_key: api_key.into(),
             model: model.into(),
             base_url: "https://openrouter.ai/api/v1/chat/completions".to_string(),
+            reasoning: std::collections::HashMap::new(),
         }
     }
 
@@ -299,13 +321,45 @@ impl OpenRouterModel {
     }
 }
 
+/// A conservative shared ledger used only when an operator selects the paid pilot.
+/// Every request reserves 2.5 cents, including failed or unresolved calls.
+fn pilot_ledger(path: &std::path::Path, event: serde_json::Value, reserve: bool) -> Result<(),ModelError> {
+    use std::io::{Read,Write,Seek,SeekFrom};
+    let mut file = fs::OpenOptions::new().read(true).append(true).create(true).open(path)
+        .map_err(|e|ModelError::Configuration(e.to_string()))?;
+    file.lock().map_err(|e|ModelError::Configuration(e.to_string()))?;
+    let mut entries = String::new();
+    file.read_to_string(&mut entries).map_err(|e|ModelError::Configuration(e.to_string()))?;
+    let mut requests = 0;
+    let mut settled = 0;
+    let mut spent = 0.0;
+    for line in entries.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).map_err(|e|ModelError::Configuration(e.to_string()))?;
+        if value["kind"] == "reservation" { requests += 1; }
+        if value["kind"] == "response" {
+            if let Some(cost) = value["usage"]["cost"].as_f64().filter(|cost| cost.is_finite() && *cost >= 0.0) {
+                settled += 1;
+                spent += cost;
+            }
+        }
+    }
+    if settled > requests { return Err(ModelError::Configuration("Pilot ledger has unmatched response".into())); }
+    // Unknown costs remain reserved. Completed costs replace their reservations.
+    // Keep $0.20 of the approved $1 as margin, with an additional request cap.
+    if reserve && (requests >= 120 || spent + (requests - settled + 1) as f64 * 0.025 > 0.800000001) {
+        return Err(ModelError::Configuration("Paid pilot reached its conservative request cap".into()));
+    }
+    file.seek(SeekFrom::End(0)).map_err(|e|ModelError::Configuration(e.to_string()))?;
+    writeln!(file,"{event}").and_then(|_|file.sync_data()).map_err(|e|ModelError::Configuration(e.to_string()))
+}
+
 impl Model for OpenRouterModel {
     fn identity(&self) -> String { format!("openrouter:{}",self.model) }
     fn child(&mut self, _task: &str) -> Result<Box<dyn Model>, ModelError> {
         Ok(Box::new(Self::new(self.api_key.clone(), self.model.clone())))
     }
     fn complete(&mut self, prompt: &str) -> Result<Decision, ModelError> {
-        Ok(self.complete_messages(&[Message { role: "user".into(), content: prompt.into() }])?.decision)
+        Ok(self.complete_messages(&[Message::text("user",prompt)])?.decision)
     }
 
     fn complete_messages(&mut self, messages: &[Message]) -> Result<Completion, ModelError> {
@@ -320,15 +374,37 @@ impl Model for OpenRouterModel {
             "model": self.model,
             "messages": messages,
             "temperature": 0.0,
-            "max_tokens": 4096
+            "max_tokens": 4096,
+            "usage": {"include":true}
         });
 
+        if let Some(messages) = payload["messages"].as_array_mut() {
+            for message in messages {
+                if let Some(id) = message["tool_calls"][0]["id"].as_str() {
+                    if let Some(details) = self.reasoning.get(id) {
+                        message["reasoning_details"] = details.clone();
+                    }
+                }
+            }
+        }
         if !tools.is_empty() {
             payload["tools"] = serde_json::json!(tools.iter().map(|tool| serde_json::json!({
                 "type":"function",
                 "function":{"name":tool.name,"description":tool.description,"parameters":tool.input_schema}
             })).collect::<Vec<_>>());
             payload["parallel_tool_calls"] = serde_json::json!(false);
+        }
+        let ledger = std::env::var_os("MINI_HARNESS_PILOT_LEDGER").map(std::path::PathBuf::from);
+        if let Some(path) = &ledger {
+            if self.model != "deepseek/deepseek-v4.1-flash" {
+                return Err(ModelError::Configuration("Paid pilot requires the price-checked deepseek/deepseek-v4.1-flash model".into()));
+            }
+            payload["max_tokens"] = serde_json::json!(2048);
+            payload["provider"] = serde_json::json!({"allow_fallbacks":false,"max_price":{"prompt":0.2,"completion":0.6,"request":0},"require_parameters":true});
+            if serde_json::to_vec(&payload).map_err(|e|ModelError::Configuration(e.to_string()))?.len() > 32768 {
+                return Err(ModelError::Configuration("Paid pilot request exceeds 32 KiB".into()));
+            }
+            pilot_ledger(path,serde_json::json!({"kind":"reservation","reserved_usd":0.025,"model":self.model}),true)?;
         }
         // Use a generous 90-second timeout to accommodate reasoning models
         // (like DeepSeek Flash) that emit internal reasoning tokens before outputting JSON.
@@ -343,7 +419,10 @@ impl Model for OpenRouterModel {
             .set("HTTP-Referer", "https://github.com/mini-harness")
             .set("X-Title", "Mini-Harness")
             .send_json(payload)
-            .map_err(|e| ModelError::Http(e.to_string()))?;
+            .map_err(|e| match e {
+                ureq::Error::Status(401, _) => ModelError::Configuration("OpenRouter authentication rejected (401)".into()),
+                other => ModelError::Http(other.to_string()),
+            })?;
 
         use std::io::Read;
         let mut bytes = Vec::new();
@@ -351,6 +430,9 @@ impl Model for OpenRouterModel {
         if bytes.len() > 1024 * 1024 { return Err(ModelError::MalformedOutput("Provider response exceeds one MiB".into())); }
         let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| ModelError::Http(e.to_string()))?;
 
+        if let Some(path) = &ledger {
+            pilot_ledger(path,serde_json::json!({"kind":"response","generation":body["id"],"model":body["model"],"provider":body["provider"],"usage":body["usage"]}),false)?;
+        }
         if let Some(err) = body.get("error") {
             return Err(ModelError::Http(format!("OpenRouter API error: {err}")));
         }
@@ -360,7 +442,13 @@ impl Model for OpenRouterModel {
             if message["tool_calls"].as_array().map_or(0, Vec::len) != 1 {
                 return Err(ModelError::MalformedOutput("Expected exactly one tool call".into()));
             }
-            parse_decision(&message.to_string())?
+            let decision = decode_native_call(message)?;
+            if let Decision::ToolCall {call_id,..} = &decision {
+                if let Some(details) = message.get("reasoning_details").filter(|value|value.is_array()) {
+                    self.reasoning.insert(call_id.clone(),details.clone());
+                }
+            }
+            decision
         } else {
             let content = message["content"].as_str().ok_or_else(|| ModelError::MalformedOutput("Missing message content".into()))?;
             parse_decision(content).or_else(|error| {
@@ -374,6 +462,9 @@ impl Model for OpenRouterModel {
             usage: Usage {
                 input_tokens: body["usage"]["prompt_tokens"].as_u64(),
                 output_tokens: body["usage"]["completion_tokens"].as_u64(),
+                cost_usd: body["usage"]["cost"].as_f64(),
+                generation_id: body["id"].as_str().map(str::to_owned),
+                provider: body["provider"].as_str().map(str::to_owned),
             },
         })
     }
@@ -395,5 +486,31 @@ impl<T: Model + ?Sized> Model for Box<T> {
 
     fn complete(&mut self, prompt: &str) -> Result<Decision, ModelError> {
         (**self).complete(prompt)
+    }
+}
+
+#[cfg(test)]
+mod pilot_tests {
+    use super::pilot_ledger;
+    use serde_json::json;
+
+    #[test]
+    fn concurrent_pilot_reservations_cannot_exceed_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("ledger.jsonl");
+        let accepted = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                (0..5).filter(|_| pilot_ledger(&ledger,json!({"kind":"reservation","reserved_usd":0.025}),true).is_ok()).count()
+            })).collect();
+            workers.into_iter().map(|worker|worker.join().unwrap()).sum::<usize>()
+        });
+        assert_eq!(accepted,32);
+        assert!(pilot_ledger(&ledger,json!({"kind":"reservation","reserved_usd":0.025}),true).is_err());
+        pilot_ledger(&ledger,json!({"kind":"response","usage":{"cost":0.001}}),false).unwrap();
+        // One known response replaces its reservation; two are needed before
+        // another full reservation fits under the conservative ceiling.
+        assert!(pilot_ledger(&ledger,json!({"kind":"reservation","reserved_usd":0.025}),true).is_err());
+        pilot_ledger(&ledger,json!({"kind":"response","usage":{"cost":0.001}}),false).unwrap();
+        assert!(pilot_ledger(&ledger,json!({"kind":"reservation","reserved_usd":0.025}),true).is_ok());
     }
 }
