@@ -1,9 +1,4 @@
-//! # Session 4 Test Suite: Long-Horizon Work, Proof Verification, and Benchmark Suite
-//!
-//! Verifies the long-horizon discipline and verification mechanics established in Session 4:
-//! - "Proof over Prose": Evidence-based completion gates rejecting premature victory declarations.
-//! - Surgical file editing invariants (existence and uniqueness).
-//! - 100% pass rate across the full 10-task quantitative benchmark evaluation battery.
+//! Session 4. Completion checks, unique edits and the ten scripted evaluations.
 
 use mini_harness::computer::{Computer, LocalComputer};
 use mini_harness::context::ContextConfig;
@@ -22,7 +17,7 @@ use tempfile::tempdir;
 #[test]
 fn test_evidence_based_completion_rejects_unverified_final() {
     let dir = tempdir().unwrap();
-    let computer = LocalComputer::new(dir.path()).unwrap();
+    let computer = LocalComputer::new(dir.path().join("workspace")).unwrap();
     computer.write_file("status.py", "HEALTHY = False\n").unwrap();
 
     let mut caps = HashSet::new();
@@ -42,11 +37,15 @@ fn test_evidence_based_completion_rejects_unverified_final() {
     // Turn 3: Model claims Final again -> ACCEPTED!
     let decisions = vec![
         Decision::final_answer("All done, everything is healthy!"),
-        Decision::tool_call("e1", "edit_file", serde_json::json!({
-            "path": "status.py",
-            "target": "HEALTHY = False",
-            "replacement": "HEALTHY = True"
-        })),
+        Decision::tool_call(
+            "e1",
+            "edit_file",
+            serde_json::json!({
+                "path": "status.py",
+                "target": "HEALTHY = False",
+                "replacement": "HEALTHY = True"
+            }),
+        ),
         Decision::final_answer("Fixed and verified."),
     ];
 
@@ -81,7 +80,7 @@ fn test_evidence_based_completion_rejects_unverified_final() {
 #[test]
 fn test_edit_file_rejects_missing_target() {
     let dir = tempdir().unwrap();
-    let computer = LocalComputer::new(dir.path()).unwrap();
+    let computer = LocalComputer::new(dir.path().join("workspace")).unwrap();
     computer.write_file("code.rs", "fn hello() {}\n").unwrap();
 
     let res = computer.edit_file("code.rs", "non_existent_target", "new_code");

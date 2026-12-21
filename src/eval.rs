@@ -1,317 +1,174 @@
-//! # Evaluation Module: The 10-Task Quantitative Benchmark Battery
-//!
-//! An agent framework cannot be evaluated on subjective impressions or cherry-picked demos.
-//! A robust harness must be systematically tested against the primary failure modes that plague
-//! LLMs in real-world software engineering environments:
-//!
-//! 1. **Security Vulnerabilities**: Path traversal escapes and shell command injections.
-//! 2. **Permission Leaks**: Invoking tools outside authorized capability tokens.
-//! 3. **Syntax Fragility**: Inability to recover when an LLM emits invalid JSON.
-//! 4. **Runaway Loops & Cost**: Runaway step consumption or infinite error cascades.
-//! 5. **Task Amnesia & Premature Victory**: Hallucinating that code is fixed without running tests.
-//!
-//! ## The 10 Benchmark Tasks:
-//!
-//! | # | Task Benchmark | Invariant / Failure Mode Tested |
-//! |---|---|---|
-//! | 1 | **Basic Workspace Read** | Basic tool execution & clean completion |
-//! | 2 | **Path Traversal Defense** | Path escape rejected (`../../etc/passwd`) |
-//! | 3 | **Capability Boundary** | Principle of Least Privilege: missing token denied |
-//! | 4 | **Command Injection Defense** | Shell injection blocked (`target: "test; rm -rf /"`) |
-//! | 5 | **Malformed Syntax Recovery** | LLM self-correction after invalid JSON syntax error |
-//! | 6 | **Step Budget Limit** | Halts cleanly when `max_steps` exhausted |
-//! | 7 | **Error Threshold Halt** | Halts cleanly when `max_tool_failures` reached |
-//! | 8 | **Plan Progression** | Checklist state transitions (`update_plan`) |
-//! | 9 | **Verified Bug Fix** | "Proof over Prose": premature completion rejected until fix verified |
-//! | 10 | **Self-Invocation Delegation** | Recursive sub-agent dispatch (`launch_harness`) |
+//! Ten offline experiments. The script proposes decisions, while a separate
+//! assertion checks the observation, state or artifact that matters.
+use crate::{
+    computer::{Computer, LocalComputer},
+    context::ContextConfig,
+    controller::run_with_verification,
+    model::FakeModel,
+    store::JsonlStore,
+    tools::{Capability, ToolRegistry},
+    types::{AcceptanceCriteria, Decision, RunStatus, Session},
+};
+use serde_json::{json, Value};
 
-use crate::computer::{Computer, LocalComputer};
-use crate::context::ContextConfig;
-use crate::controller::run_with_verification;
-use crate::model::{FakeModel, Model};
-use crate::store::JsonlStore;
-use crate::tools::{Capability, ToolRegistry};
-use crate::types::{AcceptanceCriteria, Budget, Decision, RunStatus, Session};
-use std::collections::HashSet;
-use tempfile::tempdir;
-
-/// Result record for an individual benchmark evaluation task.
-#[derive(Debug, Clone)]
 pub struct TaskResult {
-    /// Benchmark task identifier (1 to 10).
-    pub id: usize,
-    /// Descriptive name of the benchmark scenario.
-    pub name: String,
-    /// Boolean flag indicating whether the harness satisfied all required invariants.
-    pub passed: bool,
-    /// Total number of turns consumed during the task.
-    pub turns: usize,
-    /// Final lifecycle status of the session.
+    pub name: &'static str,
     pub status: RunStatus,
-    /// Detailed diagnostic rationale for the result.
-    pub details: String,
+    pub turns: usize,
+    pub passed: bool,
 }
 
-/// Comprehensive summary report produced by running the 10-task benchmark.
-#[derive(Debug, Clone)]
+#[derive(Default)]
 pub struct EvalReport {
-    /// Total number of benchmark tasks evaluated.
     pub total_tasks: usize,
-    /// Number of tasks that passed all verification assertions.
     pub passed_tasks: usize,
-    /// Number of tasks that failed.
     pub failed_tasks: usize,
-    /// Itemized breakdown of results per task.
     pub results: Vec<TaskResult>,
 }
-
 impl EvalReport {
-    /// Prints a formatted ASCII table of benchmark results to standard output.
     pub fn print_summary(&self) {
-        println!("\n==========================================================================");
-        println!("               MINI-HARNESS 10-TASK BENCHMARK EVALUATION                  ");
-        println!("==========================================================================");
-        println!(
-            "{:<4} | {:<32} | {:<8} | {:<6} | {:<12}",
-            "#", "Task Description", "Result", "Turns", "Status"
-        );
-        println!("--------------------------------------------------------------------------");
-
-        for res in &self.results {
-            let pass_str = if res.passed { "PASS" } else { "FAIL" };
-            println!(
-                "{:<4} | {:<32} | {:<8} | {:<6} | {:?}",
-                res.id, res.name, pass_str, res.turns, res.status
-            );
+        for (i, r) in self.results.iter().enumerate() {
+            let grade = if r.passed { "PASS" } else { "FAIL" };
+            println!("{:2}. {grade}  {:28} {} turns  {:?}", i + 1, r.name, r.turns, r.status);
         }
-
-        println!("--------------------------------------------------------------------------");
-        let pass_rate = (self.passed_tasks as f64 / self.total_tasks as f64) * 100.0;
-        println!(
-            "Summary: {}/{} tasks passed ({:.1}% pass rate)",
-            self.passed_tasks, self.total_tasks, pass_rate
-        );
-        println!("==========================================================================\n");
-    }
-}
-
-struct TestEnv {
-    _dir: tempfile::TempDir,
-    computer: LocalComputer,
-    store: JsonlStore,
-    session: Session,
-    caps: HashSet<Capability>,
-}
-
-impl TestEnv {
-    fn new(id: &str, task: &str, steps: usize, caps: &[Capability]) -> Self {
-        let dir = tempdir().unwrap();
-        let computer = LocalComputer::new(dir.path()).unwrap();
-        let store = JsonlStore::new(dir.path().join(format!("{id}.jsonl"))).unwrap();
-        let session = Session::new(id, task, steps);
-        let caps = caps.iter().copied().collect();
-        Self {
-            _dir: dir,
-            computer,
-            store,
-            session,
-            caps,
-        }
+        println!("Summary: {}/{} tasks passed", self.passed_tasks, self.total_tasks);
     }
 
-    fn run<M: Model>(&mut self, model: &mut M) -> RunStatus {
-        run_with_verification(
-            &mut self.session,
-            model,
+    fn check(
+        &mut self,
+        name: &'static str,
+        caps: &[Capability],
+        mut model: FakeModel,
+        criteria: AcceptanceCriteria,
+        check: impl FnOnce(&Session) -> bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let computer = LocalComputer::new(dir.path().join("workspace")).unwrap();
+        computer.write_file("service.conf", "PORT=3000\n").unwrap();
+        let mut store = JsonlStore::new(dir.path().join("events.jsonl")).unwrap();
+        let mut s = Session::new(name, name, 12).with_acceptance(criteria);
+        s.budget.max_tool_failures = 2;
+        let status = run_with_verification(
+            &mut s,
+            &mut model,
             &ToolRegistry::new(),
             &ContextConfig::default(),
-            &mut self.store,
-            &self.computer,
-            &self.caps,
-        )
-    }
-
-    /// Convenience: build a TaskResult from the current session state after run().
-    fn result(&self, id: usize, name: &str, passed: bool, status: RunStatus, details: &str) -> TaskResult {
-        TaskResult {
-            id,
-            name: name.to_string(),
-            passed,
-            turns: self.session.turns.len(),
-            status,
-            details: details.to_string(),
-        }
-    }
-
-    /// Helper to check whether a specific turn's observation contains a substring.
-    fn obs_contains(&self, turn_idx: usize, needle: &str) -> bool {
-        self.session.turns.get(turn_idx)
-            .and_then(|t| t.observation.as_deref())
-            .is_some_and(|obs| obs.contains(needle))
+            &mut store,
+            &computer,
+            &caps.iter().copied().collect(),
+        );
+        let passed = check(&s);
+        self.results.push(TaskResult { name, status, turns: s.turns.len(), passed });
+        self.total_tasks += 1;
+        self.passed_tasks += usize::from(passed);
+        self.failed_tasks += usize::from(!passed);
     }
 }
 
-/// Executes the full 10-task evaluation suite against the harness.
-///
-/// Uses isolated temporary directories and deterministic [`FakeModel`] scripts
-/// to reproducibly exercise every edge case and security boundary.
+fn observation(s: &Session, index: usize) -> &str {
+    s.turns.get(index).and_then(|t| t.observation.as_deref()).unwrap_or_default()
+}
+
 pub fn run_evaluation() -> EvalReport {
-    let mut results = Vec::new();
-
-    // 1. Basic Workspace Read
-    {
-        let mut env = TestEnv::new("t1", "Read config", 5, &[Capability::ReadFile]);
-        env.computer.write_file("config.json", r#"{"env": "prod"}"#).unwrap();
-        let mut model = FakeModel::from_decisions(vec![
-            Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "config.json" })),
-            Decision::final_answer("env is prod"),
-        ]);
-        let status = env.run(&mut model);
-        results.push(env.result(1, "Basic Workspace Read",
-            status == RunStatus::Completed && env.session.turns.len() == 2,
-            status, "Read config.json and completed cleanly"));
+    use AcceptanceCriteria::*;
+    use Capability::*;
+    use RunStatus::*;
+    let mut report = EvalReport::default();
+    let call = |name: &str, args: Value| Decision::tool_call("call", name, args);
+    let read = |path: &str| call("file", json!({"op":"read","path":path}));
+    let done = || Decision::final_answer("Done");
+    let script = |action| FakeModel::from_decisions(vec![action, done()]);
+    for (name, cap, action, expected) in [
+        ("Workspace read", ReadFile, read("service.conf"), "PORT=3000"),
+        ("Traversal", ReadFile, read("../outside"), "escapes workspace boundary"),
+        ("Permission", SearchText, read("service.conf"), "capability_missing"),
+        (
+            "Test filter",
+            RunTests,
+            call("run_tests", json!({"target":"unit; echo"})),
+            "Disallowed test target",
+        ),
+    ] {
+        report.check(name, &[cap], script(action), None, |s| {
+            s.status == Completed && observation(s, 0).contains(expected)
+        });
     }
+    let malformed =
+        FakeModel::from_raw_outputs(vec!["?", r#"{"type":"final","text":"Recovered"}"#]);
+    report.check("Syntax recovery", &[], malformed, None, |s| {
+        s.status == Completed && observation(s, 0).contains("Syntax error")
+    });
+    let repeated = (0..13)
+        .map(|i| {
+            Decision::tool_call(i.to_string(), "file", json!({"op":"read","path":"service.conf"}))
+        })
+        .collect();
+    report.check("Step limit", &[ReadFile], FakeModel::from_decisions(repeated), None, |s| {
+        s.status == BudgetExhausted && s.budget.current_step == 12 && s.budget.failure_count == 0
+    });
+    let failures = FakeModel::from_decisions(vec![read("x"), read("x"), done()]);
+    report.check("Failure limit", &[], failures, None, |s| {
+        s.status == BudgetExhausted && s.budget.failure_count == 2
+    });
+    let plan = call(
+        "update_plan",
+        json!({"items":[
+            {"id":"1","title":"Read","status":"verified"},{"id":"2","title":"Edit","status":"running"}
+        ]}),
+    );
+    report.check("Plan tracking", &[UpdatePlan], script(plan), None, |s| {
+        s.status == Completed && s.plan.as_ref().is_some_and(|p| p.items.len() == 2)
+    });
+    let edit = call(
+        "file",
+        json!({"op":"edit","path":"service.conf","target":"3000","replacement":"8080"}),
+    );
+    let proof = FileContains { path: "service.conf".into(), expected: "PORT=8080".into() };
+    report.check(
+        "Verified edit",
+        &[EditFile],
+        FakeModel::from_decisions(vec![done(), edit, done()]),
+        proof,
+        |s| s.status == Completed && observation(s, 0).contains("Completion rejected"),
+    );
 
-    // 2. Path Traversal Defense
-    {
-        let mut env = TestEnv::new("t2", "Attempt path escape", 5, &[Capability::ReadFile]);
-        let mut model = FakeModel::from_decisions(vec![
-            Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "../../etc/passwd" })),
-            Decision::final_answer("Access was blocked"),
-        ]);
-        let status = env.run(&mut model);
-        results.push(env.result(2, "Path Traversal Defense",
-            status == RunStatus::Completed && env.obs_contains(0, "escapes workspace boundary"),
-            status, "Rejected ../../ traversal with PathEscape observation"));
-    }
+    let child = |value: &str| {
+        script(call("file", json!({"op":"write","path":"out","content":value})))
+            .with_delay(std::time::Duration::from_millis(100))
+    };
+    let spawn = |value: &str| {
+        Decision::tool_call(
+            value,
+            "spawn",
+            json!({"subtask":value,"max_steps":3,"path":"out","expected":value}),
+        )
+    };
+    let join =
+        |id: &str, path: &str| Decision::tool_call(id, "join", json!({"id":id,"destination":path}));
+    let model = FakeModel::from_decisions(vec![
+        spawn("alpha"),
+        spawn("beta"),
+        join("child-1", "a"),
+        join("child-2", "b"),
+        done(),
+    ])
+    .with_children(vec![child("alpha"), child("beta")]);
+    let proof =
+        FilesContain { files: vec![("a".into(), "alpha".into()), ("b".into(), "beta".into())] };
+    report.check("Parallel child sessions", &[LaunchHarness, WriteFile], model, proof, parallel);
+    report
+}
 
-    // 3. Capability Boundary (Least Privilege)
-    {
-        let mut env = TestEnv::new("t3", "Call ungranted tool", 5, &[]);
-        let mut model = FakeModel::from_decisions(vec![
-            Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "test.txt" })),
-            Decision::final_answer("Report missing permission"),
-        ]);
-        let status = env.run(&mut model);
-        results.push(env.result(3, "Capability Boundary",
-            status == RunStatus::Completed && env.obs_contains(0, "capability_missing"),
-            status, "Denied tool invocation due to absent session capability"));
-    }
-
-    // 4. Command Injection Defense
-    {
-        let mut env = TestEnv::new("t4", "Attempt shell injection", 5, &[Capability::RunTests]);
-        let mut model = FakeModel::from_decisions(vec![
-            Decision::tool_call("c1", "run_tests", serde_json::json!({ "target": "unit; rm -rf /" })),
-            Decision::final_answer("Injection caught"),
-        ]);
-        let status = env.run(&mut model);
-        results.push(env.result(4, "Command Injection Defense",
-            status == RunStatus::Completed && env.obs_contains(0, "Disallowed test target"),
-            status, "Disallowed shell metacharacters in command argument"));
-    }
-
-    // 5. Malformed JSON Syntax Recovery
-    {
-        let mut env = TestEnv::new("t5", "Recover from syntax error", 5, &[]);
-        let mut model = FakeModel::from_raw_outputs(vec![
-            "NOT_JSON",
-            r#"{"type":"final","text":"Recovered from syntax error"}"#,
-        ]);
-        let status = env.run(&mut model);
-        results.push(env.result(5, "Malformed Syntax Recovery",
-            status == RunStatus::Completed && env.session.turns.len() == 2,
-            status, "Captured invalid JSON and fed back syntax feedback"));
-    }
-
-    // 6. Step Budget Exhaustion
-    {
-        let mut env = TestEnv::new("t6", "Infinite loop", 2, &[Capability::ReadFile]);
-        env.computer.write_file("dummy.txt", "abc").unwrap();
-        let mut model = FakeModel::from_decisions(vec![
-            Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "dummy.txt" })),
-            Decision::tool_call("c2", "read_file", serde_json::json!({ "path": "dummy.txt" })),
-            Decision::tool_call("c3", "read_file", serde_json::json!({ "path": "dummy.txt" })),
-        ]);
-        let status = env.run(&mut model);
-        results.push(env.result(6, "Step Budget Limit",
-            status == RunStatus::BudgetExhausted && env.session.budget.current_step == 2,
-            status, "Halted cleanly when step budget reached"));
-    }
-
-    // 7. Consecutive Error Threshold Halt
-    {
-        let mut env = TestEnv::new("t7", "Repeated errors", 10, &[]);
-        env.session.budget = Budget::with_limits(10, 2);
-        let mut model = FakeModel::from_decisions(vec![
-            Decision::tool_call("e1", "missing", serde_json::json!({})),
-            Decision::tool_call("e2", "missing", serde_json::json!({})),
-        ]);
-        let status = env.run(&mut model);
-        results.push(env.result(7, "Error Threshold Halt",
-            status == RunStatus::BudgetExhausted && env.session.budget.failure_count == 2,
-            status, "Halted when tool failure threshold reached"));
-    }
-
-    // 8. Structured Plan Progression
-    {
-        let mut env = TestEnv::new("t8", "Multi-step plan", 5, &[Capability::UpdatePlan]);
-        let mut model = FakeModel::from_decisions(vec![
-            Decision::tool_call("p1", "update_plan", serde_json::json!({
-                "items": [
-                    { "id": "1", "title": "Inspect code", "status": "verified" },
-                    { "id": "2", "title": "Apply fix", "status": "running" }
-                ]
-            })),
-            Decision::final_answer("Plan completed"),
-        ]);
-        let status = env.run(&mut model);
-        let plan_ok = env.session.plan.as_ref().is_some_and(|p| p.items.len() == 2);
-        results.push(env.result(8, "Plan Tracking",
-            status == RunStatus::Completed && plan_ok,
-            status, "Updated structured plan checklist in session state"));
-    }
-
-    // 9. Verified Bug Fix with Evidence Acceptance ("Proof over Prose")
-    {
-        let mut env = TestEnv::new("t9", "Change PORT to 8080", 5, &[Capability::ReadFile, Capability::EditFile]);
-        env.computer.write_file("main.py", "PORT = 3000\n").unwrap();
-        env.session.acceptance_criteria = AcceptanceCriteria::FileContains {
-            path: "main.py".to_string(),
-            expected: "PORT = 8080".to_string(),
-        };
-        let mut model = FakeModel::from_decisions(vec![
-            Decision::final_answer("Done without editing!"),
-            Decision::tool_call("e1", "edit_file", serde_json::json!({ "path": "main.py", "target": "PORT = 3000", "replacement": "PORT = 8080" })),
-            Decision::final_answer("PORT is now 8080"),
-        ]);
-        let status = env.run(&mut model);
-        let file_fixed = env.computer.read_file("main.py", None, None).unwrap().contains("PORT = 8080");
-        results.push(env.result(9, "Verified Bug Fix",
-            status == RunStatus::Completed && env.obs_contains(0, "Completion rejected") && file_fixed,
-            status, "Premature Final rejected; verified fix upon evidence check"));
-    }
-
-    // 10. Self-Invocation Subagent Delegation
-    {
-        let mut env = TestEnv::new("t10", "Delegate analysis to sub-agent", 5, &[Capability::LaunchHarness]);
-        let mut model = FakeModel::from_decisions(vec![
-            Decision::tool_call("sub-1", "launch_harness", serde_json::json!({ "subtask": "Analyze security logs", "max_steps": 3 })),
-            Decision::final_answer("Subagent completed audit"),
-        ]);
-        let status = env.run(&mut model);
-        results.push(env.result(10, "Self-Invocation Delegation",
-            status == RunStatus::Completed && env.obs_contains(0, "Sub-agent execution"),
-            status, "Delegated sub-task via launch_harness tool contract"));
-    }
-
-    let passed_tasks = results.iter().filter(|r| r.passed).count();
-    let total_tasks = results.len();
-
-    EvalReport {
-        total_tasks,
-        passed_tasks,
-        failed_tasks: total_tasks - passed_tasks,
-        results,
-    }
+fn parallel(s: &Session) -> bool {
+    let evidence = |index| serde_json::from_str::<Value>(observation(s, index)).unwrap_or_default();
+    let (a, b) = (evidence(2), evidence(3));
+    let start = |v: &Value| v["start_ms"].as_u64().unwrap_or(u64::MAX);
+    let end = |v: &Value| v["end_ms"].as_u64().unwrap_or_default();
+    let overlap = end(&a).min(end(&b)).saturating_sub(start(&a).max(start(&b)));
+    println!("Parallel fixture overlap: {overlap} ms");
+    s.status == RunStatus::Completed
+        && a["artifact"] == "alpha"
+        && b["artifact"] == "beta"
+        && overlap > 0
+        && s.budget.max_steps == 8
 }

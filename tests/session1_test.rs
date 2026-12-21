@@ -1,10 +1,4 @@
-//! # Session 1 Test Suite: The Core Loop and Inversion of Control
-//!
-//! Verifies the foundational mechanics established in Session 1:
-//! - Autonomous turn execution under Inversion of Control.
-//! - Deterministic budget termination stopping rules.
-//! - Self-correcting recovery from malformed/non-JSON LLM responses.
-//! - 3-stage robust JSON decision parsing and markdown fence stripping.
+//! Session 1. The loop, request budgets and malformed responses.
 
 use mini_harness::controller::run;
 use mini_harness::model::FakeModel;
@@ -109,12 +103,22 @@ fn test_parse_decision_normalizes_flexible_llm_schemas() {
     // 1. Implicit tool_call omitting "type": "tool_call"
     let raw_implicit = r#"{"name": "read_file", "arguments": {"path": "main.rs"}}"#;
     let d1 = mini_harness::model::parse_decision(raw_implicit).unwrap();
-    assert_eq!(d1, Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "main.rs" })));
+    assert_eq!(
+        d1,
+        Decision::tool_call("c1", "read_file", serde_json::json!({ "path": "main.rs" }))
+    );
 
     // 2. OpenAI style tool_calls array
     let raw_openai = r#"{"tool_calls": [{"id": "call_99", "function": {"name": "write_file", "arguments": "{\"path\":\"a.txt\",\"content\":\"hi\"}"}}]}"#;
     let d2 = mini_harness::model::parse_decision(raw_openai).unwrap();
-    assert_eq!(d2, Decision::tool_call("call_99", "write_file", serde_json::json!({ "path": "a.txt", "content": "hi" })));
+    assert_eq!(
+        d2,
+        Decision::tool_call(
+            "call_99",
+            "write_file",
+            serde_json::json!({ "path": "a.txt", "content": "hi" })
+        )
+    );
 
     // 3. Implicit final answer with content
     let raw_content = r#"{"content": "Completed successfully!"}"#;

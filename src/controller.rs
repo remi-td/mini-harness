@@ -1,335 +1,390 @@
-//! # Controller Module: Execution Loops, Verification Gates, and Dual Latency Measurement
-//!
-//! The Controller is the operational heartbeat of the agent harness. It implements the
-//! **Sense ──> Think ──> Act ──> Observe** feedback loop, coordinating between the Model,
-//! the Computer boundary, the Tool Registry, the Event Store, and Acceptance Verification.
-//!
-//! ## Three Progressive Loop APIs:
-//!
-//! 1. [`run`]: **Session 1 Minimal Loop**
-//!    - Pure Inversion of Control with in-memory execution.
-//!    - Self-correction on syntax errors and budget termination.
-//!
-//! 2. [`run_with_store`]: **Session 1 & 2 Durability Loop**
-//!    - Introduces append-only [`JsonlStore`] logging.
-//!    - Emits immutable [`Event`] records on every decision and tool execution.
-//!    - Enables crash resumption and post-mortem auditability.
-//!
-//! 3. [`run_with_verification`]: **Session 4 Production Controller**
-//!    - Full capability-based tool dispatch with plan tracking.
-//!    - **Dual Latency Instrumentation**: Decouples model inference time from tool execution time.
-//!    - **Evidence-Based Completion Gates ("Proof over Prose")**: Intercepts `Decision::Final`
-//!      and physically tests acceptance criteria before permitting termination.
+//! One decision loop. Session 1 supplies a tiny fake effect. The ordinary
+//! workspace and retained-package paths supply their own checks to the same loop.
+use crate::{
+    computer::Computer,
+    context::{build_messages, ContextConfig},
+    model::{Model, ModelError},
+    store::{feedback, replay_session, JsonlStore, StoreError},
+    tools::{Capability, ToolRegistry, ToolSpec},
+    types::{AcceptanceCriteria, Decision, Event, EventKind, RunStatus, Session, Turn},
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
-use crate::computer::Computer;
-use crate::context::{build_context, ContextConfig};
-use crate::model::{Model, ModelError};
-use crate::store::JsonlStore;
-use crate::tools::{Capability, ToolRegistry, ToolSpec};
-use crate::types::{Decision, Event, EventKind, RunStatus, Session, Turn};
-use std::collections::HashSet;
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
-fn record_event(
-    session: &mut Session,
-    store: &mut Option<&mut JsonlStore>,
-    kind: EventKind,
-    payload: serde_json::Value,
-) {
-    let event = Event {
-        id: session.events.len() as u64 + 1,
-        timestamp_ms: now_ms(),
-        kind,
-        payload,
-    };
-    if let Some(s) = store {
-        let _ = s.append(&event);
+/// Only inference holds a slot. In particular a parent waiting in join
+/// never holds a slot that its child needs to finish.
+#[derive(Clone, Default)]
+pub(crate) struct Control {
+    pub cancel: Arc<AtomicBool>,
+    ancestors: Vec<Arc<AtomicBool>>,
+    active: Arc<Mutex<usize>>,
+}
+
+impl Control {
+    pub fn child(&self) -> Self {
+        let mut next = self.clone();
+        next.ancestors.push(self.cancel.clone());
+        next.cancel = Arc::default();
+        next
     }
-    session.events.push(event);
-}
 
-/// Records a model error as both a ToolResult event and a synthetic error turn.
-fn record_error_turn(
-    session: &mut Session,
-    store: &mut Option<&mut JsonlStore>,
-    step: usize,
-    name: &str,
-    observation: String,
-    err_payload: serde_json::Value,
-) {
-    session.budget.record_failure();
-    record_event(
-        session,
-        store,
-        EventKind::ToolResult,
-        serde_json::json!({
-            "call_id": format!("err-{step}"),
-            "observation": &observation,
-            "is_error": true
-        }),
-    );
-    session.turns.push(Turn {
-        step,
-        decision: Decision::tool_call(format!("err-{step}"), name, err_payload),
-        observation: Some(observation),
-    });
-}
+    pub fn stopped(&self, session: &Session) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+            || self.ancestors.iter().any(|a| a.load(Ordering::Relaxed))
+            || session.remaining().is_zero()
+    }
 
-/// Unified core control loop driving agent steps across all session tiers.
-#[allow(clippy::too_many_arguments)]
-fn run_loop<M, E, V>(
-    session: &mut Session,
-    model: &mut M,
-    tools: &[ToolSpec],
-    context_cfg: &ContextConfig,
-    mut store: Option<&mut JsonlStore>,
-    mut execute_tool: E,
-    mut verify_final: V,
-    verbose: bool,
-) -> RunStatus
-where
-    M: Model,
-    E: FnMut(&str, &serde_json::Value) -> Result<String, String>,
-    V: FnMut(&str) -> Result<(), String>,
-{
-    // Record initial Task declaration event if fresh session
-    if session.turns.is_empty() && !session.events.is_empty() {
-        if let Some(task_event) = session.events.first() {
-            if task_event.kind == EventKind::Task {
-                if let Some(ref mut s) = store {
-                    let _ = s.append(task_event);
+    fn acquire(&self, s: &Session) -> Option<Slot<'_>> {
+        while !self.stopped(s) {
+            {
+                let mut n = self.active.lock().ok()?;
+                if *n < 4 {
+                    *n += 1;
+                    return Some(Slot(&self.active));
                 }
             }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+}
+struct Slot<'a>(&'a Mutex<usize>);
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut n) = self.0.lock() {
+            *n -= 1;
         }
     }
+}
 
-    while session.status == RunStatus::Running {
-        // Gate 1: Stopping rules (step count & failure thresholds)
-        if session.budget.is_exhausted() {
-            session.status = RunStatus::BudgetExhausted;
-            record_event(
-                session,
-                &mut store,
-                EventKind::Status,
-                serde_json::json!({ "status": "BudgetExhausted" }),
-            );
-            return session.status;
+impl Session {
+    pub(crate) fn remaining(&self) -> Duration {
+        Duration::from_millis(self.deadline_ms.unwrap_or_default().saturating_sub(now_ms()))
+    }
+}
+
+/// A journal is optional only for the in-memory teaching loop.
+pub(crate) struct Driver<'a> {
+    pub tools: &'a [ToolSpec],
+    pub context: &'a ContextConfig,
+    pub store: Option<&'a mut JsonlStore>,
+    pub control: &'a Control,
+    pub authority: Value,
+}
+
+impl Driver<'_> {
+    fn record(
+        &mut self,
+        s: &mut Session,
+        kind: EventKind,
+        payload: Value,
+    ) -> Result<(), StoreError> {
+        let event = Event { id: s.events.len() as u64 + 1, timestamp_ms: now_ms(), kind, payload };
+        if let Some(store) = &mut self.store {
+            store.append(&event)?;
         }
+        s.events.push(event);
+        Ok(())
+    }
 
-        if verbose {
-            println!("  [Turn {}] Requesting model decision...", session.budget.current_step + 1);
+    pub fn run(
+        mut self,
+        s: &mut Session,
+        model: &mut dyn Model,
+        mut respond: impl FnMut(&mut Session, &mut dyn Model, &Decision) -> Result<String, String>,
+    ) -> RunStatus {
+        if let Err(e) = self.drive(s, model, &mut respond) {
+            eprintln!("Session {} stopped: {e}", s.id);
+            s.status = RunStatus::Failed;
         }
+        s.status
+    }
 
-        let model_start = std::time::Instant::now();
-        let prompt = build_context(session, tools, context_cfg);
-        let decision_res = model.complete(&prompt);
-        let model_duration = model_start.elapsed();
-
-        session.budget.increment_step();
-        let step = session.budget.current_step;
-
-        match decision_res {
-            Ok(ref dec @ Decision::Final { ref text }) => {
-                if verbose {
-                    println!(
-                        "  [Turn {step}] Model completed in {:.2}s -> Proposed Final Answer.",
-                        model_duration.as_secs_f64()
-                    );
+    fn drive(
+        &mut self,
+        s: &mut Session,
+        model: &mut dyn Model,
+        respond: &mut impl FnMut(&mut Session, &mut dyn Model, &Decision) -> Result<String, String>,
+    ) -> Result<(), StoreError> {
+        use EventKind as E;
+        // Never trust mutable fields supplied alongside a replayed journal.
+        let events = match &self.store {
+            Some(store) => JsonlStore::read_events(store.path())?,
+            None => Vec::new(),
+        };
+        let identity = model.identity();
+        if s.status != RunStatus::Running
+            || events != s.events
+            || s.authority.as_ref().is_some_and(|a| a != &self.authority)
+            || s.model_id.as_ref().is_some_and(|id| *id != identity)
+            || (!events.is_empty() && replay_session(&events)? != *s)
+        {
+            return Err(StoreError::CorruptLog("session, journal or authority mismatch".into()));
+        }
+        if events.is_empty() {
+            s.authority = Some(self.authority.take());
+            s.model_id = Some(identity);
+            s.deadline_ms.get_or_insert_with(|| now_ms() + 120_000);
+            let mut task = serde_json::to_value(&*s)?;
+            task["version"] = json!(2);
+            self.record(s, E::Task, task)?;
+        }
+        let stopped = "cancelled or deadline expired";
+        let reason = loop {
+            if self.control.stopped(s) {
+                break stopped.to_owned();
+            }
+            if s.budget.is_exhausted() {
+                s.status = RunStatus::BudgetExhausted;
+                break "step or failure limit".into();
+            }
+            let messages = build_messages(s, self.tools, self.context);
+            if messages.iter().map(|m| m.content.len()).sum::<usize>() > 65536 {
+                break "message content exceeds 64 KiB".into();
+            }
+            let Some(slot) = self.control.acquire(s) else {
+                break stopped.into();
+            };
+            s.budget.increment_step();
+            let step = s.budget.current_step;
+            self.record(s, E::ModelRequest, json!({"step":step}))?;
+            if self.control.stopped(s) {
+                break stopped.into();
+            }
+            let start = Instant::now();
+            let response = model.complete(&messages, self.tools, s.remaining());
+            drop(slot);
+            let response = match response {
+                Ok(reply) => {
+                    let mut usage = json!(reply.usage);
+                    usage["elapsed_ms"] = json!(start.elapsed().as_millis());
+                    self.record(s, E::Usage, usage)?;
+                    reply.decision
                 }
-
-                // Gate 2: Evidence-based acceptance verification ("Proof over Prose")
-                match verify_final(text) {
-                    Ok(()) => {
-                        record_event(
-                            session,
-                            &mut store,
-                            EventKind::ModelDecision,
-                            serde_json::to_value(dec).expect("Decision is always serializable"),
-                        );
-                        session.turns.push(Turn {
-                            step,
-                            decision: dec.clone(),
-                            observation: None,
-                        });
-                        session.status = RunStatus::Completed;
-                        return session.status;
-                    }
-                    Err(failure_reason) => {
-                        if verbose {
-                            println!("  [Turn {step}] Acceptance check rejected completion: {failure_reason}");
+                Err(error) => Err(error),
+            };
+            if self.control.stopped(s) {
+                break stopped.into();
+            }
+            let start = Instant::now();
+            let (decision, kind, id, result) = match response {
+                Ok(d) => {
+                    self.record(s, E::ModelDecision, json!(d))?;
+                    let (kind, id) = match &d {
+                        Decision::ToolCall { call_id, .. } => {
+                            self.record(s, E::ToolCall, json!({"call_id":call_id}))?;
+                            (E::ToolResult, json!(call_id))
                         }
-                        record_error_turn(session, &mut store, step,
-                            "completion_rejected",
-                            format!("Completion rejected: {failure_reason}. Please resolve this before finishing."),
-                            serde_json::json!({ "reason": failure_reason }),
-                        );
-                    }
-                }
-            }
-            Ok(ref dec @ Decision::ToolCall {
-                ref call_id,
-                ref name,
-                ref arguments,
-            }) => {
-                if verbose {
-                    println!(
-                        "  [Turn {step}] Model completed in {:.2}s -> ToolCall: {name}({arguments})",
-                        model_duration.as_secs_f64()
-                    );
-                }
-                record_event(
-                    session,
-                    &mut store,
-                    EventKind::ModelDecision,
-                    serde_json::to_value(dec).expect("Decision is always serializable"),
-                );
-
-                let tool_start = std::time::Instant::now();
-                let (observation, is_error) = match execute_tool(name, arguments) {
-                    Ok(obs) => (obs, false),
-                    Err(err) => {
-                        session.budget.record_failure();
-                        (format!("Error executing {name}: {err}"), true)
-                    }
-                };
-                let tool_duration = tool_start.elapsed();
-
-                if verbose {
-                    let first_line = observation.lines().next().unwrap_or("");
-                    let preview = match first_line.char_indices().nth(80) {
-                        Some((idx, _)) => format!("{}...", &first_line[..idx]),
-                        None => first_line.to_string(),
+                        Decision::Final { .. } => (E::Rejected, Value::Null),
                     };
-                    println!("  [Turn {step}] Tool '{name}' executed in {:.2?} -> {preview}", tool_duration);
+                    if self.control.stopped(s) {
+                        break stopped.into();
+                    }
+                    let result = respond(s, model, &d);
+                    if matches!(d, Decision::Final { .. }) && result.is_ok() {
+                        if self.control.stopped(s) {
+                            break stopped.into();
+                        }
+                        self.record(s, E::Final, json!(d))?;
+                        s.turns.push(Turn { step, decision: d, observation: None });
+                        s.status = RunStatus::Completed;
+                        return Ok(());
+                    }
+                    (d, kind, id, result)
                 }
-
-                record_event(
-                    session,
-                    &mut store,
-                    EventKind::ToolResult,
-                    serde_json::json!({
-                        "call_id": call_id,
-                        "observation": &observation,
-                        "is_error": is_error
-                    }),
-                );
-
-                session.turns.push(Turn {
-                    step,
-                    decision: dec.clone(),
-                    observation: Some(observation),
-                });
-            }
-            Err(ModelError::MalformedOutput(raw)) => {
-                if verbose {
-                    println!("  [Turn {step}] Model completed in {:.2}s with syntax error", model_duration.as_secs_f64());
+                Err(e @ (ModelError::Configuration(_) | ModelError::ExhaustedOutputs)) => {
+                    break e.to_string()
                 }
-                record_error_turn(session, &mut store, step,
-                    "invalid_syntax",
-                    format!("Syntax error: invalid JSON. Detail: {raw}"),
-                    serde_json::json!({ "raw": raw }),
-                );
-            }
-            Err(ModelError::Http(msg)) => {
-                if verbose {
-                    println!("  [Turn {step}] Model completed in {:.2}s with HTTP error: {msg}", model_duration.as_secs_f64());
+                Err(e) => {
+                    let msg = match e {
+                        ModelError::MalformedOutput(msg) => format!("Syntax error: {msg}"),
+                        _ => e.to_string(),
+                    };
+                    (feedback(step), E::ModelError, Value::Null, Err(msg))
                 }
-                record_error_turn(session, &mut store, step,
-                    "api_error",
-                    format!("Network/API error: {msg}"),
-                    serde_json::json!({ "error": msg }),
-                );
+            };
+            let failed = result.is_err();
+            let unresolved = result.as_ref().is_err_and(|e| e.contains("unresolved_effect:"));
+            let observation = result.unwrap_or_else(|e| {
+                s.budget.record_failure();
+                if kind == E::Rejected {
+                    format!("Completion rejected: {e}")
+                } else {
+                    e
+                }
+            });
+            self.record(s,kind,json!({
+                "call_id":id,"observation":observation,"is_error":failed,"unresolved":unresolved,
+                "max_steps":s.budget.max_steps,"plan":s.plan,"context_steps":s.context_steps,
+                "elapsed_ms":start.elapsed().as_millis()
+            }))?;
+            s.turns.push(Turn { step, decision, observation: Some(observation) });
+            if unresolved {
+                break "unresolved external effect".into();
             }
-            Err(ModelError::Configuration(_) | ModelError::ExhaustedOutputs) => {
-                session.status = RunStatus::Failed;
-                return session.status;
-            }
+        };
+        if s.status == RunStatus::Running {
+            s.status = RunStatus::Failed;
         }
+        self.record(s, E::Status, json!({"status":s.status,"reason":reason}))
     }
-
-    session.status
 }
 
-/// Minimal Inversion of Control execution loop (Session 1).
-pub fn run<M, F>(session: &mut Session, model: &mut M, execute_tool: F) -> RunStatus
-where
-    M: Model,
-    F: FnMut(&str, &serde_json::Value) -> Result<String, String>,
-{
-    run_loop(
-        session,
-        model,
-        &[],
-        &ContextConfig::default(),
-        None,
-        execute_tool,
-        |_| Ok(()),
-        false,
-    )
+/// Session 1 supplies a trusted, in-memory fake tool.
+pub fn run(
+    s: &mut Session,
+    model: &mut dyn Model,
+    mut tool: impl FnMut(&str, &Value) -> Result<String, String>,
+) -> RunStatus {
+    Driver {
+        tools: &[],
+        context: &ContextConfig::default(),
+        store: None,
+        control: &Control::default(),
+        authority: json!("fixture"),
+    }
+    .run(s, model, |s, _, decision| match decision {
+        Decision::ToolCall { name, arguments, .. } => tool(name, arguments),
+        Decision::Final { .. } if s.acceptance_criteria == AcceptanceCriteria::None => {
+            Ok(String::new())
+        }
+        _ => Err("this task requires a verifier".into()),
+    })
 }
 
-/// Execution loop augmented with append-only [`JsonlStore`] event logging (Session 1 & 2).
-pub fn run_with_store<M, F>(
-    session: &mut Session,
-    model: &mut M,
-    tools: &[ToolSpec],
-    context_cfg: &ContextConfig,
-    store: &mut JsonlStore,
-    execute_tool: F,
-) -> RunStatus
-where
-    M: Model,
-    F: FnMut(&str, &serde_json::Value) -> Result<String, String>,
-{
-    run_loop(
-        session,
-        model,
-        tools,
-        context_cfg,
-        Some(store),
-        execute_tool,
-        |_| Ok(()),
-        false,
-    )
-}
-
-/// Production controller loop with evidence-based verification and dual latency tracking (Session 4).
-pub fn run_with_verification<M, C>(
-    session: &mut Session,
-    model: &mut M,
+pub fn run_with_verification(
+    s: &mut Session,
+    model: &mut dyn Model,
     registry: &ToolRegistry,
-    context_cfg: &ContextConfig,
+    context: &ContextConfig,
     store: &mut JsonlStore,
-    computer: &C,
-    granted_caps: &HashSet<Capability>,
-) -> RunStatus
-where
-    M: Model,
-    C: Computer,
-{
-    let mut plan = session.plan.take();
-    let criteria = session.acceptance_criteria.clone();
-    let status = run_loop(
-        session,
-        model,
-        registry.specs(),
-        context_cfg,
-        Some(store),
-        |name, args| {
-            registry
-                .dispatch_with_plan(name, args, granted_caps, computer, &mut plan)
-                .map_err(|e| e.to_string())
-        },
-        |_text| criteria.verify(computer),
-        true,
-    );
-    session.plan = plan;
-    status
+    computer: &dyn Computer,
+    caps: &HashSet<Capability>,
+) -> RunStatus {
+    Control::default().workspace(s, model, registry, context, store, computer, caps)
 }
 
+impl Control {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn workspace(
+        &self,
+        s: &mut Session,
+        model: &mut dyn Model,
+        registry: &ToolRegistry,
+        context: &ContextConfig,
+        store: &mut JsonlStore,
+        computer: &dyn Computer,
+        caps: &HashSet<Capability>,
+    ) -> RunStatus {
+        let mut grants: Vec<_> = caps.iter().map(|c| format!("{c:?}")).collect();
+        grants.sort();
+        let depth = self.ancestors.len();
+        let authority = json!({"capabilities":grants,"workspace":computer.root(),"depth":depth,"window":context.max_recent_turns});
+        // The workspace cannot double as the controller's evidence store.
+        if store.path().canonicalize().is_ok_and(|path| path.starts_with(computer.root())) {
+            s.status = RunStatus::Failed;
+            return s.status;
+        }
+        let tools = registry.visible(caps);
+        let mut children =
+            crate::delegation::Children::new(store.path().with_extension("children"), depth);
+        Driver { tools: &tools, context, store: Some(store), control: self, authority }.run(
+            s,
+            model,
+            |session, model, d| {
+                let controlled = crate::computer::ControlledComputer {
+                    inner: computer,
+                    timeout: session.remaining(),
+                    cancel: &self.cancel,
+                };
+                let Decision::ToolCall { name, arguments: args, .. } = d else {
+                    if children.has_pending() {
+                        return Err("join or cancel all children".into());
+                    }
+                    if session.acceptance_criteria == AcceptanceCriteria::TestsMustPass
+                        && !caps.contains(&Capability::RunTests)
+                    {
+                        return Err("test verification requires execution authority".into());
+                    }
+                    return session.acceptance_criteria.verify(&controlled).map(|_| String::new());
+                };
+                let name = name.as_str();
+                if matches!(name, "spawn" | "launch_harness" | "status" | "join" | "cancel") {
+                    let result = children.dispatch(self, session, model, name, args, caps)?;
+                    if name == "join" && !self.stopped(session) {
+                        if let Some(path) = args.get("destination") {
+                            let text =
+                                result["artifact"].as_str().ok_or("missing child artifact")?;
+                            registry
+                                .dispatch(
+                                    "write_file",
+                                    &json!({"path":path,"content":text}),
+                                    caps,
+                                    computer,
+                                )
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                    Ok(match result {
+                        Value::String(id) => id,
+                        other => other.to_string(),
+                    })
+                } else if name == "context" {
+                    let steps = args["steps"].as_array().ok_or("steps must be an array")?;
+                    if steps.len() >= context.max_recent_turns {
+                        return Err("context view exceeds limit".into());
+                    }
+                    let selected = steps
+                        .iter()
+                        .map(|s| {
+                            s.as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .filter(|n| session.turns.iter().any(|t| t.step == *n))
+                                .ok_or("unknown step")
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    session.context_steps = Some(selected);
+                    Ok("Context view updated".into())
+                } else {
+                    registry
+                        .dispatch_with_plan(name, args, caps, &controlled, &mut session.plan)
+                        .map_err(|e| e.to_string())
+                }
+            },
+        )
+    }
+}
+
+/// A trusted fixture callback cannot resume a workspace or limb session.
+pub fn run_with_store(
+    s: &mut Session,
+    model: &mut dyn Model,
+    tools: &[ToolSpec],
+    context: &ContextConfig,
+    store: &mut JsonlStore,
+    mut tool: impl FnMut(&str, &Value) -> Result<String, String>,
+) -> RunStatus {
+    let authority = json!({"fixture":tools,"window":context.max_recent_turns});
+    Driver { tools, context, store: Some(store), control: &Control::default(), authority }.run(
+        s,
+        model,
+        |s, _, d| match d {
+            Decision::ToolCall { name, arguments, .. } => tool(name, arguments),
+            Decision::Final { .. } if s.acceptance_criteria == AcceptanceCriteria::None => {
+                Ok(String::new())
+            }
+            _ => Err("verifier required".into()),
+        },
+    )
+}

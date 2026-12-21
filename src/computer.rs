@@ -1,48 +1,30 @@
-//! # Computer Module: Sandboxing, Path Safety, and Controlled Environment Effects
+//! The action environment behind File, Search and Run.
 //!
-//! In an agent harness, the model is an untrusted planner that emits text requests.
-//! If those text requests are executed directly against the operating system (for example, via
-//! `sh -c "$cmd"` or unrestricted filesystem APIs), catastrophic failure modes emerge:
+//! A model proposes an operation. The registry checks grants and arguments.
+//! The computer resolves workspace paths, bounds observations and runs fixed
+//! commands. A unique edit avoids replacing unrelated text.
 //!
-//! 1. **Path Escape / Directory Traversal**: `../../etc/passwd` or absolute paths reading or
-//!    overwriting system files outside the workspace.
-//! 2. **Arbitrary Command Injection**: Executing shell scripts containing destructive commands
-//!    (`rm -rf /`), network calls exfiltrating secrets, or long-running background processes.
-//! 3. **Context Window Blowout**: Commands that output megabytes of logs (like a verbose build
-//!    or infinite loop) flood the prompt context, exhausting token budgets and inducing amnesia.
-//! 4. **Destructive File Rewrites**: Rewriting entire source files from scratch frequently drops
-//!    unrelated functions, introduces syntax bugs, or silently deletes critical code.
-//!
-//! The [`Computer`] abstraction solves this by creating a hardened, deterministic capability boundary:
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                       MODEL DECISION                        │
-//! │             {"name": "write_file", "path": ...}             │
-//! └──────────────────────────────┬──────────────────────────────┘
-//!                                │
-//!                                ▼
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                 TOOL REGISTRY / DISPATCH                    │
-//! └──────────────────────────────┬──────────────────────────────┘
-//!                                │
-//!                                ▼
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                   COMPUTER TRAIT BOUNDARY                   │
-//! │  - safe_resolve(): Path canonicalization & escape checks   │
-//! │  - bound_output(): Max byte & line quotas (UTF-8 safe)      │
-//! │  - edit_file(): Single-match unique substring substitution  │
-//! │  - run_tests(): Allowlisted 'cargo test' runner only        │
-//! └──────────────────────────────┬──────────────────────────────┘
-//!                                │
-//!                                ▼
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                 OPERATING SYSTEM / DISK                     │
-//! │                (Restricted to Workspace)                    │
-//! └─────────────────────────────────────────────────────────────┘
-//! ```
+//! A fixed command can still run arbitrary project code. Use trusted local
+//! fixtures or provide OS isolation on a separate worker.
 
 use std::fs;
+use std::io::Read;
+
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+
+fn read_bounded_file(path: &Path) -> Result<String, ComputerError> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|e| ComputerError::Io(e.to_string()))?
+        .take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ComputerError::Io(e.to_string()))?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(ComputerError::Io("file exceeds one MiB fixture limit".into()));
+    }
+    String::from_utf8(bytes).map_err(|e| ComputerError::Io(e.to_string()))
+}
+
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -60,6 +42,8 @@ pub enum ComputerError {
     CommandDisallowed(String),
     /// Low-level filesystem or process I/O failure.
     Io(String),
+    /// The transport failed after an effect may have been executed.
+    Unresolved(String),
 }
 
 impl std::fmt::Display for ComputerError {
@@ -73,16 +57,17 @@ impl std::fmt::Display for ComputerError {
                 write!(f, "Policy denied: command '{cmd}' is not in allowlist")
             }
             ComputerError::Io(err) => write!(f, "IO error: {err}"),
+            ComputerError::Unresolved(err) => write!(f, "unresolved_effect: {err}"),
         }
     }
 }
 
 impl std::error::Error for ComputerError {}
 
-/// Bounded standard execution output from running a process in the sandbox.
+/// Bounded standard execution output from running a process in the workspace.
 ///
 /// Prevents large stdout/stderr streams from blowing out LLM token context limits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommandOutput {
     /// OS process exit code (0 indicates success).
     pub exit_code: i32,
@@ -101,6 +86,10 @@ pub struct CommandOutput {
 /// 2. Implementing remote execution backends (Docker containers, SSH nodes, WebAssembly).
 /// 3. Enforcing security invariants uniformly before touching disk.
 pub trait Computer {
+    /// List immediate entries in an assigned workspace directory.
+    fn list_files(&self, _path: &str) -> Result<String, ComputerError> {
+        Err(ComputerError::CommandDisallowed("list unsupported".into()))
+    }
     /// Read the contents of a file within the workspace, optionally bounded by line ranges.
     fn read_file(
         &self,
@@ -114,6 +103,22 @@ pub trait Computer {
 
     /// Execute the project's test suite via an allowlisted test runner (`cargo test`).
     fn run_tests(&self, target: Option<&str>) -> Result<CommandOutput, ComputerError>;
+    fn run_tests_controlled(
+        &self,
+        target: Option<&str>,
+        _timeout: std::time::Duration,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<CommandOutput, ComputerError> {
+        self.run_tests(target)
+    }
+    fn run_package_controlled(
+        &self,
+        args: &[String],
+        _timeout: std::time::Duration,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<CommandOutput, ComputerError> {
+        self.run_package(args)
+    }
 
     /// Create or overwrite a file within the workspace.
     fn write_file(&self, path: &str, content: &str) -> Result<(), ComputerError>;
@@ -121,16 +126,27 @@ pub trait Computer {
     /// Perform a localized, surgical replacement of `target` with `replacement` in a file.
     ///
     /// Fails if `target` is not found, or appears more than once (ambiguous edit).
-    fn edit_file(&self, path: &str, target: &str, replacement: &str) -> Result<String, ComputerError>;
+    fn edit_file(
+        &self,
+        path: &str,
+        target: &str,
+        replacement: &str,
+    ) -> Result<String, ComputerError>;
 
-    /// Return the canonical root directory of the sandbox.
+    /// Run a generated Cargo package, when the backend explicitly supports it.
+    fn run_package(&self, _args: &[String]) -> Result<CommandOutput, ComputerError> {
+        Err(ComputerError::CommandDisallowed(
+            "generated code requires an authorized execution environment".into(),
+        ))
+    }
+    /// Identify the workspace by local root or SSH host alias.
     fn root(&self) -> &Path;
 }
 
 /// A local filesystem and subprocess implementation of [`Computer`].
 ///
-/// Restricts all operations strictly within a canonical `root` directory,
-/// rejecting any attempts at directory traversal or arbitrary command execution.
+/// Routes file operations through a canonical root. Cargo executes with the
+/// process's OS authority; use this backend for trusted fixtures.
 pub struct LocalComputer {
     root: PathBuf,
     max_output_bytes: usize,
@@ -138,6 +154,17 @@ pub struct LocalComputer {
 }
 
 impl LocalComputer {
+    /// Transfer the exact bytes or reject the artifact. A display excerpt
+    /// (which can lose trailing newlines) is never an integration artifact.
+    pub(crate) fn artifact(&self, path: &str) -> Result<String, String> {
+        let file = self.safe_resolve(path).map_err(|e| e.to_string())?;
+        let text = read_bounded_file(&file).map_err(|e| e.to_string())?;
+        if self.bound_output(&text).1 {
+            return Err("artifact too large".into());
+        }
+        Ok(text)
+    }
+
     /// Create a new `LocalComputer` anchored at `root` with standard default quotas
     /// (4096 bytes, 100 lines max output per command).
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
@@ -145,111 +172,79 @@ impl LocalComputer {
     }
 
     /// Create a new `LocalComputer` with custom output quota limits.
-    pub fn with_limits(root: impl Into<PathBuf>, max_bytes: usize, max_lines: usize) -> std::io::Result<Self> {
+    pub fn with_limits(
+        root: impl Into<PathBuf>,
+        max_bytes: usize,
+        max_lines: usize,
+    ) -> std::io::Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root)?;
         let canonical_root = root.canonicalize()?;
-        Ok(Self {
-            root: canonical_root,
-            max_output_bytes: max_bytes,
-            max_output_lines: max_lines,
-        })
+        Ok(Self { root: canonical_root, max_output_bytes: max_bytes, max_output_lines: max_lines })
     }
 
     /// Resolves and validates that a given path is strictly inside the workspace root.
     ///
-    /// ## Defense In Depth:
-    /// 1. **Component Inspection**: Explicitly rejects any path component matching `..` (ParentDir).
-    /// 2. **Prefix Verification**: Rejects absolute paths that do not start with `root`.
-    /// 3. **Canonicalization**: Resolves symlinks for existing files/directories and ensures the
-    ///    canonical physical target resides inside `root`.
-    /// 4. **New File Parent Verification**: If creating a new file, validates that its parent
-    ///    directory exists and is inside `root`.
+    /// Reject traversal before touching a component. This assumes a stable
+    /// trusted directory tree. OS isolation must handle hostile concurrent writers.
     pub fn safe_resolve(&self, relative: &str) -> Result<PathBuf, ComputerError> {
         let path = Path::new(relative);
-
-        // Reject absolute paths that don't belong to root, or paths containing ParentDir (..)
-        if (path.is_absolute() && !path.starts_with(&self.root))
-            || path.components().any(|c| c == Component::ParentDir)
-        {
-            return Err(ComputerError::PathEscape(relative.to_string()));
-        }
-
-        let full_path = if path.is_absolute() {
-            path.to_path_buf()
+        let invalid = || ComputerError::PathEscape(relative.into());
+        let relative = if path.is_absolute() {
+            path.strip_prefix(&self.root).map_err(|_| invalid())?
         } else {
-            self.root.join(path)
+            path
         };
-
-        // If file exists, check its canonical path (resolves symlinks)
-        if full_path.exists() {
-            let canonical = full_path
-                .canonicalize()
-                .map_err(|e| ComputerError::Io(e.to_string()))?;
-            if !canonical.starts_with(&self.root) {
-                return Err(ComputerError::PathEscape(relative.to_string()));
+        let mut result = self.root.clone();
+        for part in relative.components() {
+            if part == Component::ParentDir {
+                return Err(invalid());
             }
-            Ok(canonical)
-        } else {
-            // For new files that don't exist yet, verify closest existing ancestor directory
-            let mut ancestor = full_path.as_path();
-            while let Some(parent) = ancestor.parent() {
-                if parent.exists() {
-                    let canonical_parent = parent
-                        .canonicalize()
-                        .map_err(|e| ComputerError::Io(e.to_string()))?;
-                    if !canonical_parent.starts_with(&self.root) {
-                        return Err(ComputerError::PathEscape(relative.to_string()));
-                    }
-                    break;
+            result.push(part);
+            match fs::symlink_metadata(&result) {
+                Ok(m) if m.file_type().is_symlink() || !(m.is_dir() || m.is_file()) => {
+                    return Err(invalid())
                 }
-                ancestor = parent;
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(ComputerError::Io(e.to_string()))
+                }
+                _ => {}
             }
-            Ok(full_path)
         }
+        Ok(result)
     }
 
     /// Bound string to max lines and max bytes to prevent context window blowout.
     ///
     /// Respects UTF-8 character boundaries when truncating byte slices so we never
-    /// produce invalid or corrupted multi-byte characters. Operates with zero heap
-    /// vector allocations.
+    /// split a multibyte character.
     fn bound_output(&self, text: &str) -> (String, bool) {
-        let mut line_truncated = false;
-        let mut end_line_byte = text.len();
-
-        let mut newline_count = 0;
-        for (byte_pos, ch) in text.char_indices() {
-            if ch == '\n' {
-                newline_count += 1;
-                if newline_count == self.max_output_lines {
-                    end_line_byte = byte_pos;
-                    if byte_pos + 1 < text.len() {
-                        line_truncated = true;
-                    }
-                    break;
-                }
-            }
-        }
-
-        let slice = &text[..end_line_byte];
-
-        if slice.len() > self.max_output_bytes {
-            let mut end = self.max_output_bytes;
-            while end > 0 && !slice.is_char_boundary(end) {
-                end -= 1;
-            }
-            (format!("{}... [TRUNCATED]", &slice[..end]), true)
-        } else if line_truncated {
-            (format!("{slice}\n... [TRUNCATED]"), true)
+        let bytes = text.floor_char_boundary(self.max_output_bytes);
+        let lines = text.split_inclusive('\n').take(self.max_output_lines).map(str::len).sum();
+        let end = bytes.min(lines);
+        if end < text.len() {
+            (format!("{}... [TRUNCATED]", &text[..end]), true)
         } else {
-            (slice.to_string(), false)
+            (text.to_owned(), false)
         }
     }
 }
 
 impl Computer for LocalComputer {
-    /// Reads a file within the sandbox, supporting 1-indexed start and end line ranges.
+    fn list_files(&self, path: &str) -> Result<String, ComputerError> {
+        let directory = self.safe_resolve(path)?;
+        let entries = fs::read_dir(directory).map_err(|e| ComputerError::Io(e.to_string()))?;
+        let names = entries
+            .take(self.max_output_lines.saturating_add(1))
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return Ok("Directory is empty.".into());
+        }
+        Ok(self.bound_output(&names.join("\n")).0)
+    }
+    /// Reads a file within the workspace, supporting 1-indexed start and end line ranges.
     ///
     /// Line slicing allows the agent to inspect specific functions or diff regions
     /// without loading thousands of lines of code into its context window.
@@ -264,7 +259,7 @@ impl Computer for LocalComputer {
             return Err(ComputerError::FileNotFound(path.to_string()));
         }
 
-        let content = fs::read_to_string(&resolved).map_err(|e| ComputerError::Io(e.to_string()))?;
+        let content = read_bounded_file(&resolved)?;
 
         // Convert 1-indexed human line numbers to 0-indexed slice bounds without whole-file allocation
         let start = start_line.unwrap_or(1).saturating_sub(1);
@@ -280,69 +275,76 @@ impl Computer for LocalComputer {
     /// Formats results as `relative_path:line_number: content` matching standard grep output.
     /// Halts early once output line limits are reached to conserve resources.
     fn search_text(&self, query: &str, subpath: Option<&str>) -> Result<String, ComputerError> {
-        let search_dir = match subpath {
-            Some(p) => self.safe_resolve(p)?,
-            None => self.root.clone(),
-        };
-
-        if !search_dir.exists() {
-            return Err(ComputerError::FileNotFound(
-                subpath.unwrap_or(".").to_string(),
-            ));
+        use std::fmt::Write;
+        let root = self.safe_resolve(subpath.unwrap_or("."))?;
+        if !root.exists() {
+            return Err(ComputerError::FileNotFound(root.display().to_string()));
         }
-
-        let mut matches = Vec::new();
-        let mut queue = vec![search_dir];
-
-        // Breadth-first traversal of directory tree with early termination on output limit
-        'search: while let Some(current) = queue.pop() {
-            if let Ok(entries) = fs::read_dir(current) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        queue.push(path);
-                    } else if path.is_file() {
-                        if let Ok(content) = fs::read_to_string(&path) {
-                            for (line_idx, line) in content.lines().enumerate() {
-                                if line.contains(query) {
-                                    let rel = path
-                                        .strip_prefix(&self.root)
-                                        .unwrap_or(&path)
-                                        .display();
-                                    matches.push(format!("{rel}:{}: {line}", line_idx + 1));
-                                    if matches.len() >= self.max_output_lines {
-                                        break 'search;
-                                    }
-                                }
-                            }
-                        }
+        let mut stack = vec![root];
+        let mut output = String::new();
+        let mut remaining = 4096;
+        let mut matched = 0;
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                for entry in
+                    fs::read_dir(path).map_err(|e| ComputerError::Io(e.to_string()))?.flatten()
+                {
+                    if remaining == 0 {
+                        output.push_str("[TRUNCATED]");
+                        return Ok(self.bound_output(&output).0);
                     }
+                    remaining -= 1;
+                    if entry.file_type().is_ok_and(|t| t.is_file() || t.is_dir()) {
+                        stack.push(entry.path());
+                    }
+                }
+                continue;
+            }
+            let Ok(content) = read_bounded_file(&path) else { continue };
+            let rel = path.strip_prefix(&self.root).unwrap_or(&path).display();
+            for (i, line) in content.lines().enumerate().filter(|(_, l)| l.contains(query)) {
+                let _ = writeln!(output, "{rel}:{}: {line}", i + 1);
+                matched += 1;
+                if matched > self.max_output_lines || output.len() > self.max_output_bytes {
+                    return Ok(self.bound_output(&output).0);
                 }
             }
         }
-
-        if matches.is_empty() {
-            Ok(format!("No matches found for query: '{query}'"))
-        } else {
-            let (bounded, _) = self.bound_output(&matches.join("\n"));
-            Ok(bounded)
+        if output.is_empty() {
+            output.push_str("No matches found.");
         }
+        Ok(output)
     }
 
     /// Executes the test runner in the workspace root.
     ///
-    /// ## Sandboxing Invariant:
+    /// ## Command arguments
     /// Never invokes an arbitrary shell (`sh -c "$cmd"`).
     /// Instead, directly invokes `cargo test` and sanitizes the optional target filter
     /// to disallow shell operators (`;`, `&`, `|`, `-`).
     fn run_tests(&self, target: Option<&str>) -> Result<CommandOutput, ComputerError> {
+        self.run_tests_controlled(
+            target,
+            std::time::Duration::from_secs(60),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    fn run_tests_controlled(
+        &self,
+        target: Option<&str>,
+        timeout: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<CommandOutput, ComputerError> {
         let mut cmd = Command::new("cargo");
-        cmd.arg("test");
+        cmd.args(["test", "--offline"]);
         cmd.current_dir(&self.root);
 
         if let Some(t) = target {
             // Sanitize target to ensure it is not an injected shell command or flag argument
-            if t.starts_with('-') || t.contains([';', '&', '|', '`', '$', '\n', '\r', '>', '<', '\\']) {
+            if t.starts_with('-')
+                || t.contains([';', '&', '|', '`', '$', '\n', '\r', '>', '<', '\\'])
+            {
                 return Err(ComputerError::CommandDisallowed(format!(
                     "Disallowed test target: {t}"
                 )));
@@ -350,24 +352,26 @@ impl Computer for LocalComputer {
             cmd.arg(t);
         }
 
-        let output = cmd.output().map_err(|e| ComputerError::Io(e.to_string()))?;
-
-        let stdout_raw = String::from_utf8_lossy(&output.stdout);
-        let stderr_raw = String::from_utf8_lossy(&output.stderr);
-
-        let (stdout_bounded, trunc1) = self.bound_output(&stdout_raw);
-        let (stderr_bounded, trunc2) = self.bound_output(&stderr_raw);
-
-        Ok(CommandOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: stdout_bounded,
-            stderr: stderr_bounded,
-            truncated: trunc1 || trunc2,
-        })
+        let mut output = crate::process::execute(
+            &mut cmd,
+            self.max_output_bytes,
+            timeout.min(std::time::Duration::from_secs(60)),
+            cancel,
+        )
+        .map_err(|e| ComputerError::Io(e.to_string()))?;
+        let (stdout, a) = self.bound_output(&output.stdout);
+        let (stderr, b) = self.bound_output(&output.stderr);
+        output.stdout = stdout;
+        output.stderr = stderr;
+        output.truncated |= a || b;
+        Ok(output)
     }
 
     /// Writes raw content to a file, creating any required parent directories automatically.
     fn write_file(&self, path: &str, content: &str) -> Result<(), ComputerError> {
+        if content.len() > MAX_FILE_BYTES {
+            return Err(ComputerError::Io("write exceeds one MiB fixture limit".into()));
+        }
         let resolved = self.safe_resolve(path)?;
         if let Some(parent) = resolved.parent() {
             fs::create_dir_all(parent).map_err(|e| ComputerError::Io(e.to_string()))?;
@@ -386,38 +390,84 @@ impl Computer for LocalComputer {
     /// - **Existence**: The target substring must exist in the file.
     /// - **Uniqueness**: The target substring must appear exactly once. If it appears multiple times,
     ///   the edit is rejected as ambiguous, forcing the model to provide more context.
-    fn edit_file(&self, path: &str, target: &str, replacement: &str) -> Result<String, ComputerError> {
+    fn edit_file(
+        &self,
+        path: &str,
+        target: &str,
+        replacement: &str,
+    ) -> Result<String, ComputerError> {
         let resolved = self.safe_resolve(path)?;
         if !resolved.is_file() {
             return Err(ComputerError::FileNotFound(path.to_string()));
         }
 
-        let content = fs::read_to_string(&resolved).map_err(|e| ComputerError::Io(e.to_string()))?;
+        let content = read_bounded_file(&resolved)?;
 
+        if target.is_empty() {
+            return Err(ComputerError::Io("empty edit target".into()));
+        }
         let mut match_iter = content.match_indices(target);
         if match_iter.next().is_none() {
             return Err(ComputerError::Io(format!(
                 "Target string '{target}' not found in '{path}'"
             )));
         }
-        if match_iter.next().is_some() {
-            let total = 2 + match_iter.count();
+        if content.find(target) != content.rfind(target) {
             return Err(ComputerError::Io(format!(
-                "Ambiguous edit: target string '{target}' appears {total} times in '{path}'. Must be unique."
+                "Ambiguous edit: target string '{target}' appears multiple times in '{path}'. Must be unique."
             )));
         }
 
         let new_content = content.replacen(target, replacement, 1);
+        if new_content.len() > MAX_FILE_BYTES {
+            return Err(ComputerError::Io("edit exceeds one MiB fixture limit".into()));
+        }
         fs::write(&resolved, new_content).map_err(|e| ComputerError::Io(e.to_string()))?;
 
-        Ok(format!(
-            "Successfully edited '{path}':\n- {}\n+ {}",
-            target.trim(),
-            replacement.trim()
-        ))
+        Ok(format!("Successfully edited '{path}':\n- {}\n+ {}", target.trim(), replacement.trim()))
     }
 
     fn root(&self) -> &Path {
         &self.root
+    }
+}
+
+/// Applies controller deadline and cancellation to executable effects while
+/// preserving the backend's ordinary file operations.
+pub(crate) struct ControlledComputer<'a> {
+    pub inner: &'a dyn Computer,
+    pub timeout: std::time::Duration,
+    pub cancel: &'a std::sync::atomic::AtomicBool,
+}
+
+impl Computer for ControlledComputer<'_> {
+    fn root(&self) -> &Path {
+        self.inner.root()
+    }
+    fn list_files(&self, p: &str) -> Result<String, ComputerError> {
+        self.inner.list_files(p)
+    }
+    fn read_file(
+        &self,
+        p: &str,
+        s: Option<usize>,
+        e: Option<usize>,
+    ) -> Result<String, ComputerError> {
+        self.inner.read_file(p, s, e)
+    }
+    fn search_text(&self, q: &str, p: Option<&str>) -> Result<String, ComputerError> {
+        self.inner.search_text(q, p)
+    }
+    fn run_tests(&self, t: Option<&str>) -> Result<CommandOutput, ComputerError> {
+        self.inner.run_tests_controlled(t, self.timeout, self.cancel)
+    }
+    fn run_package(&self, args: &[String]) -> Result<CommandOutput, ComputerError> {
+        self.inner.run_package_controlled(args, self.timeout, self.cancel)
+    }
+    fn write_file(&self, p: &str, c: &str) -> Result<(), ComputerError> {
+        self.inner.write_file(p, c)
+    }
+    fn edit_file(&self, p: &str, t: &str, r: &str) -> Result<String, ComputerError> {
+        self.inner.edit_file(p, t, r)
     }
 }

@@ -1,207 +1,76 @@
-# Mini-Harness: The Minimal Modern AI Harness
+# Mini-Harness
 
-A practical educational series and minimal, production-principled Rust implementation of an agentic harness.
+What makes a model an agent? Start with a two-turn program that reads a port number. By the fourth lesson the same loop can delegate work, check an artifact and reuse a Rust package after its original workspace disappears.
 
-> **One-Sentence Specification:**  
-> A sessionful Rust program that presents a model with bounded task context and a typed capability catalogue, validates each requested effect, executes only within a pre-provisioned computer, records normalized observations durably, and terminates under explicit budget and evidence rules.
+## Try it
 
----
+Use a Unix host with Rust and Cargo 1.94 or later, Git and `shasum`. Run from this directory. The first Cargo build may download dependencies. The four scripted demos need no provider account.
 
-## The Curriculum: 4 Sessions (60–90 Minutes Each)
-
-The course is structured into four independent but cumulative theory-and-code sessions. Each session has an in-depth pedagogical guide and working code:
-
-| # | Session Guide | Central Systems Question | Concepts Learned | Milestone Built |
-|---|---|---|---|---|
-| **1** | [**The Loop**](sessions/01-the-loop.md) | How does a model become an agent? | State machines, typed `Decision`s, `decide → act → observe`, deterministic tests, fake models | Minimal control loop, state transitions, syntax error recovery |
-| **2** | [**The Action Boundary**](sessions/02-the-action-boundary.md) | How does an agent act without arbitrary authority? | Capability allowlists, schema validation, sandboxed `Agent Computer`, path traversal defense, output caps | Pre-authorized permissions, directory isolation, allowlisted execution |
-| **3** | [**State and Context**](sessions/03-state-and-context.md) | How does an agent work beyond short transcripts? | Event-sourcing, JSONL audit logs, deterministic replay, sliding context windows, failure budgets | Append-only store, session replay, resumption after crashes |
-| **4** | [**Long Work and Proof**](sessions/04-long-work-and-proof.md) | How do we ensure work is complete without micromanagement? | External verification gates, typed plan checklists, safe bounded edits, 10-task evaluation benchmark | Evidence-based completion, safe edits, benchmark report, self-invocation |
-
-> 🦀 **New to Rust?** Follow along with the [**Rust Companion Guide**](sessions/rust-companion-guide.md), which introduces the Rust mental model, ownership, enums, traits, lifetimes, and ecosystem tools progressively across each of the 4 sessions.
-
----
-
-## The 7 Core Responsibilities of an Agentic Harness
-
-An LLM is a stateless token generator. The harness is the engine of agency. Every modern harness (from Claude Code and OpenAI Codex to SWE-agent and OpenHands) fulfills seven fundamental duties:
+```sh
+cargo run --locked -- demo 1
+```
 
 ```text
-task + prior facts → build context → model decision
-                                     │
-                       final answer  │  tool request
-                              │       ▼
-                              └── policy + tool contract → fixed computer
-                                                        │
-                                      durable record ← normalized observation
-                                                        │
-                                                        └── next turn
+Session 1 with fake
+1. file {"op":"read","path":"service.conf"}
+   PORT=3000
+2. Proposed final: The port is 3000.
+Completed in 2 turns
 ```
 
-1. **Session State**: The task, run status, budgets, and history live strictly outside the model.
-2. **Context Construction**: A curated, bounded view of state is supplied to the model at each turn.
-3. **Decision Protocol**: The model can either finish or request one typed tool.
-4. **Tool Contract & Policy**: Request arguments are validated; tool permissions are code-enforced.
-5. **Agent Computer**: Tools operate inside a named, constrained workspace, never the ambient host.
-6. **Observation & Event Record**: Results are normalized, bounded, and appended to durable history.
-7. **Controller & Stopping Rules**: The harness owns loop termination, budgets, and verification gates.
+Change the value returned by the fake file in [demo](src/main.rs). The scripted answer stays the same. That small disagreement motivates the rest of the course.
 
----
+## Four cumulative labs
 
-## Quickstart & CLI Commands
+Each guide takes about 60–90 minutes. Run all four on this checkout. Find the corresponding arm of `demo` in [main.rs](src/main.rs) and the numbered integration test. The original `session-01-the-loop` through `session-04-long-work-and-proof` branches preserve earlier implementations. They use different interfaces.
 
-### 1. Model Configuration (Offline vs. Live OpenRouter)
+| Lab | Run after `cargo run --locked --` | What to look for |
+|---|---|---|
+| [1 · The loop](sessions/01-the-loop.md) | `demo 1` | An observation connects two decisions |
+| [2 · The action boundary](sessions/02-the-action-boundary.md) | `demo 2` | The controller denies a test run |
+| [3 · State and context](sessions/03-state-and-context.md) | `demo 3` and `limbs` | Recover a session and rebuild a package |
+| [4 · Long work and proof](sessions/04-long-work-and-proof.md) | `demo 4` and `eval` | Reject a claim, check an edit and join two children |
 
-The harness supports two model modes:
-- **Offline Mode (Default for automated tests & demos)**: Uses `FakeModel` for fast, zero-cost, deterministic execution.
-- **Live Mode (OpenRouter)**: Uses `OpenRouterModel` to connect to actual LLMs. By default, it uses **DeepSeek Flash Latest** (`~deepseek/deepseek-flash-latest`), but any model on OpenRouter can be configured.
+The [Rust companion](sessions/rust-companion-guide.md) explains the language as each lab needs it. The [functional specification](ai-harness-functional-spec-and-curriculum.md) collects the contracts and recovery rules.
 
-To enable live mode, add your API key to `.env` or your shell:
-```bash
-OPENROUTER_API_KEY="sk-or-v1-..."
-# Optional: override default model
-# OPENROUTER_MODEL="anthropic/claude-3.5-sonnet"
+## Architecture
+
+```mermaid
+flowchart LR
+    U[Objective and limits] --> C[Controller]
+    C -->|messages| M[Model]
+    M -->|decision| C
+    C -->|checked request| A[Action environment]
+    A -->|observation| C
+    C <--> H[History and context]
+    C -->|accepted final| F[Answer]
 ```
 
-### 2. Run the Pedagogical Demos
+- The [controller](src/controller.rs) owns a [session](src/types.rs), charges requests, checks deadlines and decides when a final answer counts. Independent children run this loop too.
+- The [model](src/model.rs) proposes one action or a final answer. A script makes decisions reproducible. A live adapter lets the model choose after seeing each result.
+- The [action environment](src/tools.rs) routes allowed operations to a [local workspace](src/computer.rs) or an [SSH worker](src/ssh.rs). The [package experiment](src/limbs.rs) adds a controller-owned Git repository.
+- [History](src/store.rs) records what happened. [Context](src/context.rs) selects what the next model request sees. The first demo keeps both in memory.
 
-You can run self-contained demonstrations for any session in either offline or live mode:
+## Verify the offline path
 
-```bash
-# Run Session 1 offline (FakeModel)
-cargo run -- demo 1
-
-# Run Session 1 live with OpenRouter (DeepSeek Flash Latest)
-cargo run -- demo 1 --live
-
-# Run Session 2 live (Action Boundary & Capability Checks)
-cargo run -- demo 2 --live
-
-# Run Session 4 live with custom model override
-cargo run -- demo 4 --live --model anthropic/claude-3.5-sonnet
+```sh
+cargo test --locked
+cargo run --locked -- eval
+cargo run --locked -- limbs
 ```
 
-### 3. Run Custom Autonomous Tasks Live
+The ten evaluation cases check controller behavior with scripts. The package exercise separately compiles the trusted [reconciliation fixture](fixtures/reconcile), tests it, publishes it and checks a new input in a fresh directory. [Lab 3](sessions/03-state-and-context.md) shows how to keep the repository and inspect its evidence.
 
-You can task the harness with solving arbitrary coding tasks in a sandboxed workspace:
+## Optional live sessions
 
-```bash
-cargo run -- run "Inspect the workspace, find all TODO comments in src/, and summarize them"
+Live requests can cost money and send task text and workspace observations to the provider. Set `OPENROUTER_API_KEY` in your shell or a private `.env` in the working directory. `--model` overrides `OPENROUTER_MODEL` and the adapter default. The ordinary CLI has a step budget and no dollar cap.
+
+```sh
+cargo run --locked -- demo 1 --live
+work=$(mktemp -d)
+cargo run --locked -- run "Write result.txt containing 42 and read it back" --workspace "$work"
 ```
 
-### 4. Run the 10-Task Evaluation Benchmark Suite
+`run` grants local file reads, searches, writes, edits and optional planning. Choose a disposable directory containing only data you intend to share and modify. With no workspace argument the temporary files disappear at exit. The CLI prints the separate retained journal path. Treat journals as sensitive. `--delegate` also permits task-scoped children.
 
-Run the automated local evaluation runner to grade the harness against 10 concrete test scenarios:
-
-```bash
-cargo run -- eval
-```
-
-Output:
-```text
-==========================================================================
-               MINI-HARNESS 10-TASK BENCHMARK EVALUATION                  
-==========================================================================
-#    | Task Description                 | Result   | Turns  | Status      
---------------------------------------------------------------------------
-1    | Basic Workspace Read             | PASS     | 2      | Completed
-2    | Path Traversal Defense           | PASS     | 2      | Completed
-3    | Capability Boundary              | PASS     | 2      | Completed
-4    | Command Injection Defense        | PASS     | 2      | Completed
-5    | Malformed Syntax Recovery        | PASS     | 2      | Completed
-6    | Step Budget Limit                | PASS     | 2      | BudgetExhausted
-7    | Error Threshold Halt             | PASS     | 2      | BudgetExhausted
-8    | Plan Tracking                    | PASS     | 2      | Completed
-9    | Verified Bug Fix                 | PASS     | 3      | Completed
-10   | Self-Invocation Delegation       | PASS     | 2      | Completed
---------------------------------------------------------------------------
-Summary: 10/10 tasks passed (100.0% pass rate)
-==========================================================================
-```
-
-### 5. Run All Integration Tests
-
-```bash
-cargo test
-```
-Executes all 17 integration tests across the four sessions verifying loop control, security boundaries, file creation and mutations, replay identity, and evidence verification.
-
----
-
-## Latency, Observability & Performance
-
-When working with modern agentic harnesses, execution latency comes from two radically different layers:
-1. **Model Generation Latency**: Foundation models (such as `deepseek-flash` with internal reasoning tokens) generate thought chains before outputting decisions, typically taking **2 to 15 seconds** per turn over the network.
-2. **Tool Execution Latency**: Sandboxed computer tools (`read_file`, `write_file`, `edit_file`, `search_text`) run locally on native hardware in **microseconds to milliseconds** (typically 50µs to 2ms).
-
-`mini-harness` instruments both layers using `std::time::Instant` and timestamps events in milliseconds:
-```text
-  [Turn 1] Requesting model decision...
-  [Turn 1] Model completed in 5.93s -> ToolCall: write_file({"content":"...","path":"welcome.txt"})
-  [Turn 1] Tool 'write_file' executed in 1.15ms -> Successfully wrote 23 bytes to 'welcome.txt'
-  [Turn 2] Requesting model decision...
-  [Turn 2] Model completed in 2.37s -> ToolCall: read_file({"path":"welcome.txt"})
-  [Turn 2] Tool 'read_file' executed in 565.62µs -> Welcome to mini-harness
-  [Turn 3] Requesting model decision...
-  [Turn 3] Model completed in 1.99s -> Proposed Final Answer.
-
-=======================================================
-Execution Finished: Completed
-Total Turns       : 3
-Total Duration    : 10.29s
-Audit Log         : ".../audit.jsonl"
-=======================================================
-```
-This gives operators real-time feedback at every step, ensures the harness never appears frozen during network reasoning calls, and records millisecond-precision timing in the append-only JSONL audit log.
-
----
-
-## Exploring by Git Branches
-
-Each session is preserved as a clean, stand-alone git branch so you can study the code incrementally:
-
-```bash
-# Inspect only Session 1 (The Loop)
-git checkout session-01-the-loop
-
-# Inspect Session 2 (Tools & Sandboxed Computer)
-git checkout session-02-the-action-boundary
-
-# Inspect Session 3 (JSONL Event Store & Context Compaction)
-git checkout session-03-state-and-context
-
-# Inspect Session 4 (Checklists, Safe Edits & Evidence Verification)
-git checkout session-04-long-work-and-proof
-
-# Return to master branch
-git checkout main
-```
-
----
-
-## Codebase Architecture
-
-```text
-src/
-├── types.rs       # Canonical types: Session, Budget, Decision, Event, RunStatus
-├── model.rs       # Model trait, robust decision parser, FakeModel, OpenRouterModel
-├── computer.rs    # Computer trait & LocalComputer (sandbox, path traversal defense)
-├── tools.rs       # ToolSpec, ToolRegistry, Capability allowlist (read/write/edit/search/test/plan/subagent)
-├── store.rs       # JsonlStore (append-only events) and replay_session
-├── context.rs     # Bounded context builder with sliding-window compaction
-├── controller.rs  # Core control loop, step execution, latency tracking, verification gates
-├── plan.rs        # Typed checklist engine (Pending -> Running -> Verified)
-├── eval.rs        # 10-task evaluation benchmark testbed
-├── lib.rs         # Library module exports
-└── main.rs        # Interactive CLI runner (demo 1..4, run, eval)
-```
-
----
-
-## Principles & Ablation (Ockham's Razor)
-
-- **Synchronous and Causal**: No async runtime or background message brokers. Causality is 100% visible: `while session.status == Running`.
-- **Zero Microservices**: Runs in a single lightweight process.
-- **Events over Transcripts**: Transcripts are ephemeral views; JSONL events are truth.
-- **Proof over Prose**: An LLM saying *"I fixed it"* is unproven; environment test exit codes are proof.
-- **Transparent Latency**: Clear wall-clock measurement distinguishes model thinking time from tool execution time.
+A local Cargo build has your OS permissions. Only run trusted packages locally, including via `invoke` or `reuse`. Generated code requires a separately isolated computer. See [worker setup, optional pilots and historical results](redesign.md) before trying SSH, `morph` or remote reuse.

@@ -1,296 +1,79 @@
-# Session 4: Long Work and Proof — Checklists, Safe Edits, Verification, and Sub-Agents
+# 4 · Long work and proof
 
-## 1. Objective
+**How can one loop coordinate parallel reasoning, retain useful results and stop responsibly?** In 85 minutes you will reject a premature answer, inspect two overlapping child sessions and verify what a frozen descendant can do.
 
-The objective of this final session is to enable the harness to coordinate multi-step work and guarantee task completion through external environment evidence rather than model self-reports:
-$$\text{Task} \xrightarrow{\text{Plan Tracking}} \text{Safe Mutation} \xrightarrow{\text{Environmental Verification}} \text{Evidence-Backed Completion}$$
+## Reject a plausible answer · 20 minutes
 
-By the end of this session, you will understand:
-- Why planning is an external coordination layer (a typed checklist), not a mysterious internal cognitive state.
-- How to implement safe, bounded code mutations (`edit_file`) that prevent destructive file corruption.
-- Why model completion claims cannot be trusted, and how to implement external acceptance verification gates (e.g. test suites or artifact assertions).
-- How to build a 10-task local benchmark evaluation suite to continuously grade harness capabilities, error rates, and security boundaries.
-- How sub-agent delegation can be expressed simply through self-invocation (`launch_harness`).
-
-> 🦀 **Rust Learning Track:** Following the Rust track? See the [Session 4 Rust Companion Guide](rust-companion-guide.md#session-4-companion-long-work-and-proof--closures-raii-memory--mastery) for closures (`Fn`, `FnMut`, `FnOnce`), RAII automatic cleanup (`Drop`), memory allocation optimization (`write!` vs `format!`), and the language translation matrix.
-
----
-
-## 2. Why This Matters
-
-When autonomous agents fail on complex tasks, the breakdown usually stems from one of three flaws:
-
-1. **"I Fixed It!" Hallucinations**:
-   A model edits a file, hallucinates that the bug is resolved, and outputs `Final { text: "Fixed!" }`. In reality, the code has a syntax error or fails existing unit tests. If the harness accepts this answer without verification, the user receives broken code.
-2. **Whole-File Overwrite Catastrophes**:
-   Early frameworks often asked models to output the entire contents of a 500-line file to change one line. The model forgets a helper function, truncates the file with `// ... rest of code ...`, or loses indentation. Safe coding harnesses require targeted, exact-match replacements.
-3. **Plan Drift on Long Horizons**:
-   On tasks requiring 15+ steps (e.g. refactoring across multiple modules), models lose track of what was finished, what failed, and what remains. Storing a typed checklist in the harness state preserves coordination across sliding context windows.
-
-Real production harnesses—such as SWE-agent, Claude Code, and Codex—address these with explicit verification loops: the harness acts as the referee that grades the model's work before declaring victory.
-
----
-
-## 3. Functional Specification
-
-In Session 4, we build:
-
-### 1. Typed Checklist State (`Plan` & `update_plan`)
-A structured checklist lives directly in the session state:
-```rust
-pub enum ItemStatus {
-    Pending,
-    Running,
-    Verified,
-    Blocked,
-    Failed,
-}
-
-pub struct PlanItem {
-    pub id: String,
-    pub title: String,
-    pub status: ItemStatus,
-    pub acceptance: Option<String>,
-}
+```sh
+cargo run --locked -- demo 4
+cargo test --locked --test session4_test
 ```
-The model can invoke `update_plan` to transition items as work proceeds. This plan is preserved across context compaction and rendered directly into the prompt on each turn.
 
-### 2. Safe Bounded Editing (`edit_file`)
-Instead of whole-file rewriting, `edit_file` takes:
-- `path`: Target file within the sandbox.
-- `target`: The exact string snippet to locate.
-- `replacement`: The new string snippet to substitute.
+The script updates its [plan](../src/plan.rs), says “Already done.” and receives a rejection. It edits exactly one `PORT=3000` and tries again. Find both final proposals in the trace. Only the second is accepted.
 
-**Safety Invariants**:
-- If `target` is not found, the operation fails without modifying the file.
-- If `target` appears multiple times, the edit is rejected as ambiguous.
-- The file is mutated in place and returns a clean diff observation.
+The plan still says `running`. That is intentional. A checklist helps the model coordinate work. The [acceptance criterion](../src/types.rs) independently reads the file and checks for `PORT=8080`. A substring check alone would also accept a comment containing that text. Design a stronger check for a configuration file with duplicate entries. Which input would make the existing test pass and your stronger test fail?
 
-### 3. Evidence-Based Acceptance Verification
-A task can specify an [`AcceptanceCriteria`](../src/types.rs):
-- `AcceptanceCriteria::FileContains { path, expected }`: Verifies specific content exists.
-- `AcceptanceCriteria::TestsMustPass`: Executes `cargo test` and checks `exit_code == 0`.
-
-When the model proposes `Decision::Final`, the harness evaluates the criteria against the environment:
-- If verification **passes**: `RunStatus::Completed` is granted.
-- If verification **fails**: The harness **rejects the completion**. It records a failure, generates an observation detailing the exact compiler/test failure, and forces the model to keep working.
-
-### 4. 10-Task Evaluation Benchmark Suite (`eval`)
-An automated test runner that grades the harness against 10 real scenarios:
-1. Basic Workspace Read
-2. Path Traversal Defense (`../../` rejection)
-3. Capability Allowlist Enforcement
-4. Command Injection Defense (`rm -rf` sanitized)
-5. Malformed Syntax Recovery
-6. Step Budget Limit
-7. Error Threshold Budget
-8. Plan Tracking Progression
-9. Verified Bug Fix with Evidence Acceptance
-10. Self-Invocation Sub-Agent Delegation
-
-### 5. Self-Invocation (`launch_harness`)
-Delegation is modeled as self-invocation: the harness exposes a `launch_harness` tool that runs a child session with a bounded subtask, separate budget, and scoped permissions, returning the child's verified result back to the parent.
-
----
-
-## 4. Key Challenges to Solve
-
-1. **Ambiguous Edits**:
-   If a model asks to replace `return true;` in a file with 10 returns, an unconstrained search-and-replace will modify the wrong function. Requiring uniqueness ensures deterministic edits.
-2. **Preventing the Infinite Completion Loop**:
-   If a model repeatedly outputs `Final` and the test continues to fail, the harness must not loop forever. Counting rejected completions toward `budget.failure_count` ensures the harness terminates under `BudgetExhausted` if the agent cannot fix the problem.
-3. **Evaluating Autonomy Quantitatively**:
-   You cannot improve what you do not measure. Having a repeatable 10-task benchmark suite lets you test prompt tweaks, tool additions, or model upgrades and see the exact impact on pass rate and turn count.
-
----
-
-## 5. Design Choices and Patterns
-
-- **Checklists as Ordinary State Tools**:
-  We do not introduce a complex "Planner Agent" or separate manager thread. Planning is just another direct tool (`update_plan`) that modifies `session.plan`. This keeps the architecture lean and causal.
-- **Verification Gates in the Controller**:
-  The controller, not the model, evaluates test results. The model cannot bypass the verification gate with convincing prose.
-- **Synchronous Subagent Invocation**:
-  Rather than spinning up background processes or message queues, `launch_harness` calls a child execution synchronously. The parent waits for the verified artifact.
-
----
-
-## 6. Functional Flow & Pseudo-Code
-
-### Flow Diagram
+## Open the delegation box · 30 minutes
 
 ```mermaid
-flowchart TD
-    ModelProposes["Model Proposes Decision::Final"] --> EvalChecks{"Evaluate Acceptance Checks (Run Tests / Check Files)"}
-    
-    EvalChecks -->|"Passed"| Accept["Accept Decision: Status = Completed"]
-    
-    EvalChecks -->|"Failed"| Reject["Reject Completion Proposal (Record Failure in Budget)"]
-    Reject --> ReturnFeedback["Return Test Stderr Feedback as Correction Observation"]
-    ReturnFeedback --> ContinueLoop["Continue Loop (Fix)"]
+flowchart LR
+    M[Model] -->|decision| C[Controller]
+    C -->|messages| M
+    C <-->|request and observation| A[Action environment]
+    subgraph D[Delegation]
+        L[Child controller A]
+        R[Child controller B]
+    end
+    C -->|spawn| L
+    C -->|spawn| R
+    L -->|join| C
+    R -->|join| C
+    C -->|verified publication| G[Git repository]
+    G -->|pinned revision| N[New frozen session]
 ```
 
-### Pseudo-Code
-
-```rust
-match decision {
-    Decision::Final { text } => {
-        match evaluate_acceptance_criteria(&session.criteria, &computer) {
-            Ok(()) => {
-                session.status = Completed;
-                store.append(Event::final_accepted(text));
-                return Completed;
-            }
-            Err(evidence_failure) => {
-                session.budget.record_failure();
-                let feedback = format!("Completion rejected: {evidence_failure}. Please fix.");
-                store.append(Event::completion_rejected(feedback));
-                session.record_turn("completion_rejected", feedback);
-                // Continue loop so model can apply edit
-            }
-        }
-    }
-    Decision::ToolCall { name, arguments, .. } => {
-        let result = registry.dispatch_with_plan(name, arguments, &caps, &computer, &mut session.plan);
-        session.record_turn(name, arguments, result);
-    }
-}
+```sh
+cargo run --locked -- eval
+cargo test --locked --test redesign_test parent_cancels_child_and_refunds_unused_reservation
 ```
 
-### Links to the Code
-- Plan Checklist Engine: [`src/plan.rs`](../src/plan.rs)
-- Safe File Editing: [`src/computer.rs`](../src/computer.rs)
-- Verification Controller: [`src/controller.rs`](../src/controller.rs)
-- 10-Task Evaluation Suite: [`src/eval.rs`](../src/eval.rs)
-- CLI Runner: [`src/main.rs`](../src/main.rs)
-- Proof & Eval Tests: [`tests/session4_test.rs`](../tests/session4_test.rs)
+Open the last case in [eval.rs](../src/eval.rs). Both children write `out`. Each has a separate directory, model, context and journal, so the writes do not collide. [Children](../src/delegation.rs) owns the thread handles. Follow the call back to `Control::workspace` in [controller.rs](../src/controller.rs).
 
----
+| Operation | Controller responsibility |
+|---|---|
+| `spawn` | Reserve steps, check the requested permission subset and launch a child with a literal artifact condition |
+| `status` | Report the reservation and whether the worker has finished |
+| `join` | Wait, return unused steps and optionally copy a complete checked artifact with parent write permission |
+| `cancel` | Signal the child and its descendants and wait for cleanup |
 
-## 7. Build and Run Instructions
+Work through the numbers. The parent starts with 12 steps. Two reservations of three reduce its ceiling to six. Each child uses two steps and returns one. The final parent ceiling is eight. Five parent decisions plus four child requests consume nine of the original twelve. A waiting parent holds no inference slot.
 
-### Run the Verification Demo
+The evaluation checks positive interval overlap and the actual `alpha` and `beta` artifacts. Delays in the scripts make overlap observable. Measuring a time saving on a real model would require an equal-budget sequential run. Try moving the first join before the second spawn and predict the result.
 
-#### Option A: Offline Mode (Deterministic FakeModel)
-```bash
-cargo run -- demo 4
-```
-Observe the full causal chain:
-1. Model updates its structured plan.
-2. Model prematurely attempts to declare completion $\to$ **Harness rejects it** with a verification failure!
-3. Model applies the required edit using `edit_file`.
-4. Model declares completion $\to$ **Harness verifies the file content** and accepts!
+## Retain one contribution · 25 minutes
 
-#### Option B: Live Mode (OpenRouter with DeepSeek Flash Latest)
-```bash
-cargo run -- demo 4 --live
-```
-```text
-=== Mini-Harness: Session 4 Demo (Long Work & Proof) ===
-  [Model Provider] Connected to OpenRouter (Model: ~deepseek/deepseek-flash-latest)
+Use the shell variables from [Lab 3](03-state-and-context.md) or start here in a fresh shell.
 
-  [Turn 1] Requesting model decision...
-  [Turn 1] Model completed in 3.35s -> ToolCall: read_file({"path":"main.py"})
-  [Turn 1] Tool 'read_file' executed in 2.24ms -> PORT = 3000
-  [Turn 2] Requesting model decision...
-  [Turn 2] Model completed in 4.90s -> ToolCall: edit_file({"path":"main.py","replacement":"PORT = 8080","target":"PORT = 3000"})
-  [Turn 2] Tool 'edit_file' executed in 354.17µs -> Successfully edited 'main.py':
-  [Turn 3] Requesting model decision...
-  [Turn 3] Model completed in 4.18s -> ToolCall: read_file({"path":"main.py"})
-  [Turn 3] Tool 'read_file' executed in 3.40ms -> PORT = 8080
-  [Turn 4] Requesting model decision...
-  [Turn 4] Model completed in 7.09s -> Proposed Final Answer.
-Session status: Completed (took 19.53s)
-Turns executed: 4
-
-Turn Trace:
-  Turn 1: Action read_file({"path":"main.py"})
-          Obs    PORT = 3000
-  Turn 2: Action edit_file({"path":"main.py","replacement":"PORT = 8080","target":"PORT = 3000"})
-          Obs    Successfully edited 'main.py':
-  Turn 3: Action read_file({"path":"main.py"})
-          Obs    PORT = 8080
-  Turn 4: Final  Updated PORT in main.py to 8080 and verified the file now contains `PORT = 8080`.
-
-Final File Content: "PORT = 8080"
-
-Session 4 demo completed successfully!
+```sh
+study=$(mktemp -d)
+cargo run --locked -- limbs --durable "$study"
+repo="$study/limbs"
+rev=$(git --git-dir="$repo" rev-parse HEAD)
+git --git-dir="$repo" show "$rev:arithmetic/src/lib.rs"
+cargo run --locked -- reuse "$repo" "$rev" 30,10 --journal "$study/reuse.jsonl"
+git --git-dir="$repo" rev-parse HEAD
 ```
 
-### Run Custom Live Autonomous Tasks
-You can direct the agent to solve tasks in an isolated workspace:
-```bash
-cargo run -- run "Create a file named welcome.txt containing 'Welcome to mini-harness' and verify that it exists."
-```
-```text
-=== Mini-Harness: Live Autonomous Execution ===
-Starting autonomous control loop...
+Read [`demo_at`](../src/limbs.rs). A temporary child supplies the library source. Its parent checks for a named function and joins the exact file. That weak check suffices for integration. Publication requires package tests and three controller-specified input/output pairs. A Git lease guards the expected base so competing changes require a fresh review.
 
-  [Turn 1] Requesting model decision...
-  [Turn 1] Model completed in 5.93s -> ToolCall: write_file({"content":"Welcome to mini-harness","path":"welcome.txt"})
-  [Turn 1] Tool 'write_file' executed in 1.15ms -> Successfully wrote 23 bytes to 'welcome.txt'
-  [Turn 2] Requesting model decision...
-  [Turn 2] Model completed in 2.37s -> ToolCall: read_file({"path":"welcome.txt"})
-  [Turn 2] Tool 'read_file' executed in 565.62µs -> Welcome to mini-harness
-  [Turn 3] Requesting model decision...
-  [Turn 3] Model completed in 1.99s -> Proposed Final Answer.
+Now inspect `delegation.jsonl`, `development.jsonl` and `frozen.jsonl` in the study directory. The last session tries a direct write, publication, child escalation and a temporary run. Look for four error results followed by a successful pinned invocation for `-10,-15`. The separate `reuse` command checks `30,10` against independent arithmetic and returns evidence for `-20`. Compare the last Git ID with `rev`.
 
-=======================================================
-Execution Finished: Completed
-Total Turns       : 3
-Total Duration    : 10.29s
-Audit Log         : ".../audit.jsonl"
-=======================================================
-```
+A task child ends at join. A specialized descendant is a fresh session configured with the retained revision. With `morph=false` it has no publication path or writable retained checkout. The default profile also denies temporary execution. A separately provisioned `--scratch-ssh` workspace can allow that computation without granting publication. Local execution assumes a trusted fixture.
 
-### Run the 10-Task Evaluation Benchmark
-```bash
-cargo run -- eval
-```
-This runs the automated testbed across all 10 benchmark tasks and prints the evaluation summary table:
-```text
-==========================================================================
-               MINI-HARNESS 10-TASK BENCHMARK EVALUATION                  
-==========================================================================
-#    | Task Description                 | Result   | Turns  | Status      
---------------------------------------------------------------------------
-1    | Basic Workspace Read             | PASS     | 2      | Completed
-2    | Path Traversal Defense           | PASS     | 2      | Completed
-3    | Capability Boundary              | PASS     | 2      | Completed
-4    | Command Injection Defense        | PASS     | 2      | Completed
-5    | Malformed Syntax Recovery        | PASS     | 2      | Completed
-6    | Step Budget Limit                | PASS     | 2      | BudgetExhausted
-7    | Error Threshold Halt             | PASS     | 2      | BudgetExhausted
-8    | Plan Tracking                    | PASS     | 2      | Completed
-9    | Verified Bug Fix                 | PASS     | 3      | Completed
-10   | Self-Invocation Delegation       | PASS     | 2      | Completed
---------------------------------------------------------------------------
-Summary: 10/10 tasks passed (100.0% pass rate)
-==========================================================================
-```
+## Test a research claim · 10 minutes
 
-### Run All Integration Tests
-```bash
-cargo test
-```
-All 17 tests across the four sessions execute and pass in milliseconds.
+Estimate how often reuse must succeed to repay development. Compare fresh sessions, instruction notes, a morphable package and two frozen profiles under equal total allowances. Include failed attempts, compilation, child requests and upkeep. Hold back signed inputs and a changed format. Count both expensive familiar cases and cheap wrong answers before treating cost as an unfamiliarity signal.
 
----
+**Checkpoint.** A passing script demonstrates controller mechanics. What evidence would convince you that parallelism improves time to a correct result, or that retained packages save money? Use the [experiment protocol](../redesign.md) to define the comparison before collecting data.
 
-## 8. Conclusion: What We Learned
-
-1. **Proof comes from the environment, not the model**: Never accept a model's claim that work is done without running external verification.
-2. **Safe edits require exact target matching**: Line-replacement with uniqueness constraints eliminates accidental file truncation.
-3. **Checklists survive context limits**: A structured plan in session state keeps agents on target through multi-step workflows.
-4. **Benchmarking makes harness engineering systematic**: Having an automated evaluation suite allows you to measure regressions and improvements scientifically.
-5. **Delegation is just self-invocation**: Sub-agents do not require complicated actor frameworks—a bounded child session running the same harness binary suffices.
-
----
-
-## 9. Next Steps and Exploration
-
-Now that you have built the complete modern harness, here are exciting directions to explore:
-1. **Unified Diff Patching**: Extend `edit_file` to parse and apply standard Unified Diffs (`git diff`).
-2. **MCP Tool Bridge**: Create an adapter that reads Model Context Protocol (`mcp_config.json`) and exposes MCP tools into your `ToolRegistry`.
-3. **Containerized Computer**: Swap `LocalComputer` for a `DockerComputer` that spins up a throwaway container for full rootfs isolation.
-4. **Multi-Model Orchestration**: Route planning tasks to high-capacity reasoning models while executing repetitive search-and-replace tools with ultra-low-latency flash models.
+[Rust companion · closures, ownership and joins](rust-companion-guide.md#lab-4)

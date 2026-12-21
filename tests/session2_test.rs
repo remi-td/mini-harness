@@ -1,11 +1,4 @@
-//! # Session 2 Test Suite: Sandboxing, Capabilities, and Controlled Effects
-//!
-//! Verifies the security and execution invariants established in Session 2:
-//! - Path traversal attacks (`../../etc/passwd`) are blocked before touching disk.
-//! - Capability-based authorization strictly enforces the Principle of Least Privilege.
-//! - Input arguments are structurally validated against tool schemas.
-//! - Arbitrary shell command injections in subprocess execution are rejected.
-//! - Tool outputs are bounded by byte and line quotas to protect prompt context.
+//! Session 2. Workspace paths, grants, argument checks and bounded output.
 
 use mini_harness::computer::{Computer, LocalComputer};
 use mini_harness::tools::{Capability, ToolError, ToolRegistry};
@@ -23,7 +16,7 @@ fn test_path_traversal_attack_rejected() {
     let mut caps = HashSet::new();
     caps.insert(Capability::ReadFile);
 
-    // Attempt traversal outside sandbox
+    // Attempt traversal outside the workspace
     let malicious_args = serde_json::json!({
         "path": "../../etc/passwd"
     });
@@ -53,10 +46,7 @@ fn test_missing_capability_rejected() {
     });
 
     let res = registry.dispatch("read_file", &args, &caps, &computer);
-    assert_eq!(
-        res.unwrap_err(),
-        ToolError::CapabilityMissing("read_file".to_string())
-    );
+    assert_eq!(res.unwrap_err(), ToolError::CapabilityMissing("read_file".to_string()));
 }
 
 /// Verifies that tool argument schemas are strictly enforced prior to execution.
@@ -121,12 +111,7 @@ fn test_normal_tool_output_is_bounded() {
     caps.insert(Capability::ReadFile);
 
     let res = registry
-        .dispatch(
-            "read_file",
-            &serde_json::json!({ "path": "large.txt" }),
-            &caps,
-            &computer,
-        )
+        .dispatch("read_file", &serde_json::json!({ "path": "large.txt" }), &caps, &computer)
         .unwrap();
 
     assert!(res.contains("[TRUNCATED]"));
@@ -151,10 +136,7 @@ fn test_write_file_creates_file_and_enforces_capability() {
         &caps,
         &computer,
     );
-    assert_eq!(
-        res.unwrap_err(),
-        ToolError::CapabilityMissing("write_file".to_string())
-    );
+    assert_eq!(res.unwrap_err(), ToolError::CapabilityMissing("write_file".to_string()));
 
     // 2. With WriteFile capability -> Success
     caps.insert(Capability::WriteFile);

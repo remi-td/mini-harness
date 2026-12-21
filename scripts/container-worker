@@ -1,0 +1,65 @@
+#!/bin/sh
+# Build, create or destroy a disposable isolated mini-harness SSH worker.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+state=${MINI_HARNESS_WORKER_STATE:-"$repo/misc/container-worker"}
+name=${MINI_HARNESS_WORKER_NAME:-mini-harness-worker}
+image=${MINI_HARNESS_WORKER_IMAGE:-mini-harness-worker:local}
+case "${1:-}" in
+  build)
+    # Send only the worker source/build files; never send .env or Git history.
+    tar -C "$repo" -cf - Cargo.toml Cargo.lock src scripts/worker \
+        fixtures/reconcile/Cargo.toml fixtures/reconcile/Cargo.lock fixtures/reconcile/README.md \
+        fixtures/reconcile/src fixtures/reconcile/arithmetic | docker build -t "$image" -f scripts/worker/Dockerfile -
+    ;;
+  start)
+    if docker container inspect "$name" >/dev/null 2>&1; then
+      echo "Worker already exists; run stop before replacing it." >&2
+      exit 1
+    fi
+    mkdir -p "$state"
+    chmod 700 "$state"
+    if [ ! -f "$state/id_ed25519" ]; then
+      ssh-keygen -q -t ed25519 -N '' -f "$state/id_ed25519"
+    fi
+    docker run -d --name "$name" --network none \
+      --read-only --memory 1g --cpus 2 --pids-limit 128 \
+      --security-opt no-new-privileges --cap-drop ALL \
+      --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add SYS_CHROOT --cap-add DAC_OVERRIDE \
+      --tmpfs /run/sshd:rw,nosuid,nodev,size=8m \
+      --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+      --tmpfs /workspace:rw,exec,nosuid,nodev,uid=10001,gid=10001,size=512m \
+      --tmpfs /home/agent:rw,nosuid,nodev,uid=10001,gid=10001,size=16m \
+      --mount "type=bind,source=$state/id_ed25519.pub,target=/run/mini-harness/authorized_keys,readonly" \
+      "$image" >/dev/null
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+      if docker exec "$name" cat /run/sshd/ssh_host_ed25519_key.pub > "$state/host.pub" 2>/dev/null; then break; fi
+      sleep 1
+    done
+    test -s "$state/host.pub"
+    printf 'mini-harness-worker %s\n' "$(cat "$state/host.pub")" > "$state/known_hosts"
+    cat > "$state/ssh_config" <<CONFIG
+Host mini-harness-worker
+    HostName mini-harness-worker
+    HostKeyAlias mini-harness-worker
+    ProxyCommand docker exec --user agent -i $name nc 127.0.0.1 2222
+    User agent
+    IdentityFile "$state/id_ed25519"
+    UserKnownHostsFile "$state/known_hosts"
+    GlobalKnownHostsFile /dev/null
+    StrictHostKeyChecking yes
+    IdentitiesOnly yes
+    BatchMode yes
+    ForwardAgent no
+CONFIG
+    printf '{"op":"list","path":"."}' | ssh -F "$state/ssh_config" mini-harness-worker mini-harness worker
+    printf '\nWorker started. Use MINI_HARNESS_SSH_CONFIG=%s/ssh_config and host mini-harness-worker\n' "$state"
+    ;;
+  stop)
+    if docker container inspect "$name" >/dev/null 2>&1; then docker rm -f "$name" >/dev/null; fi
+    ;;
+  *)
+    echo "Usage: $0 build|start|stop" >&2
+    exit 2
+    ;;
+esac

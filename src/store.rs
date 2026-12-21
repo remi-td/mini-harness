@@ -1,52 +1,10 @@
-//! # Store Module: Append-Only Event Sourcing and Deterministic Replay
-//!
-//! Production agent harnesses face severe reliability challenges:
-//! - **Unexpected Crashes**: An OS process may be terminated by OOM killers, network timeouts,
-//!   or system reboots mid-execution.
-//! - **Mutable State Corruption**: Mutating in-memory session objects across loops risks subtle
-//!   desynchronization between what the model saw and what was saved.
-//! - **Auditability & Observability**: Post-mortems require knowing the exact prompt, raw model
-//!   response, tool arguments, latency, and tool output for every single turn.
-//!
-//! ## The Event Sourcing Pattern:
-//!
-//! Rather than persisting mutable snapshots of `Session`, we record an append-only ledger of
-//! immutable [`Event`] instances to disk using JSON Lines (`.jsonl`).
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                    CONTROLLER EVENT STREAM                  │
-//! │   Task ──> ModelDecision ──> ToolResult ──> Status ...      │
-//! └──────────────────────────────┬──────────────────────────────┘
-//!                                │
-//!                     append()   ▼   flush()
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                   JSONL APPEND-ONLY LOG                     │
-//! │  {"id":1, "kind":"Task", "timestamp_ms":100, ...}           │
-//! │  {"id":2, "kind":"ModelDecision", "timestamp_ms":420, ...}  │
-//! │  {"id":3, "kind":"ToolResult", "timestamp_ms":480, ...}     │
-//! └──────────────────────────────┬──────────────────────────────┘
-//!                                │
-//!                 replay_session() (Fold Function)
-//!                                ▼
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                 RECONSTRUCTED SESSION STATE                 │
-//! │   Session { turns: [...], budget: ..., status: ... }        │
-//! └─────────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! Mathematically, the current state of a session at step $N$ is a deterministic fold over its events:
-//!
-//! $$\text{Session}_N = \mathrm{fold}(\text{InitialState}, \text{Events}_{1 \dots N})$$
-//!
-//! This guarantees:
-//! 1. **Zero Data Loss**: Every event is fsynced/flushed immediately upon creation.
-//! 2. **Crash Resumption**: Replaying the event log recovers the exact state prior to crash.
-//! 3. **Time Travel Debugging**: Replaying events up to turn $K$ allows inspecting past agent state.
-
+//! One writer per journal. The controller syncs intent before dispatch.
+//! Replay accepts a prefix ending between turns and never performs effects.
+//! Earlier formats can be inspected with read_events, but lack the current
+//! recovery contract and must be started as new, explicitly authorized tasks.
 use crate::types::{Decision, Event, EventKind, RunStatus, Session, Turn};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Domain errors occurring during log persistence, deserialization, or replay.
@@ -76,10 +34,20 @@ impl std::error::Error for StoreError {}
 ///
 /// Designed for low overhead and crash safety:
 /// - Opens file with `append: true, create: true`.
-/// - Flushes after every write to guarantee on-disk durability.
+/// - Flushes and syncs each append.
 pub struct JsonlStore {
     path: PathBuf,
     writer: File,
+    next_id: u64,
+    failed: bool,
+}
+
+impl Drop for JsonlStore {
+    fn drop(&mut self) {
+        // Release immediately even if a concurrent subprocess temporarily inherited
+        // the descriptor between fork and exec.
+        let _ = self.writer.unlock();
+    }
 }
 
 impl JsonlStore {
@@ -92,157 +60,217 @@ impl JsonlStore {
             std::fs::create_dir_all(parent).map_err(StoreError::Io)?;
         }
 
-        let writer = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(StoreError::Io)?;
+        let writer =
+            OpenOptions::new().create(true).append(true).open(&path).map_err(StoreError::Io)?;
 
-        Ok(Self { path, writer })
+        writer.try_lock().map_err(|e| {
+            StoreError::CorruptLog(format!("Journal already locked or lock failed: {e}"))
+        })?;
+        let events = Self::read_events(&path)?;
+        if events.iter().enumerate().any(|(i, event)| event.id != i as u64 + 1) {
+            return Err(StoreError::CorruptLog("Nonsequential event IDs".into()));
+        }
+        let next_id = events.len() as u64 + 1;
+        Ok(Self { path, writer, next_id, failed: false })
     }
 
     /// Serializes an [`Event`] to JSON and appends it as a single line, followed by an immediate flush.
     pub fn append(&mut self, event: &Event) -> Result<(), StoreError> {
-        let line = serde_json::to_string(event).map_err(StoreError::Serialization)?;
-        writeln!(self.writer, "{line}").map_err(StoreError::Io)?;
-        // Immediate flush ensures durability before next external action starts
-        self.writer.flush().map_err(StoreError::Io)?;
+        if self.failed || event.id != self.next_id {
+            return Err(StoreError::CorruptLog(
+                "Journal append disabled or unexpected event id".into(),
+            ));
+        }
+        let mut line = serde_json::to_vec(event).map_err(StoreError::Serialization)?;
+        line.push(b'\n');
+        let result = self
+            .writer
+            .write_all(&line)
+            .and_then(|_| self.writer.flush())
+            .and_then(|_| self.writer.sync_data());
+        if let Err(error) = result {
+            self.failed = true;
+            return Err(StoreError::Io(error));
+        }
+        self.next_id += 1;
         Ok(())
     }
 
     /// Reads all events from a `.jsonl` file sequentially into memory.
     ///
-    /// Ignores blank lines. Returns [`StoreError::CorruptLog`] with the line number
-    /// if any line fails JSON deserialization.
+    /// An incomplete last line may represent an unknown effect.
     pub fn read_events(path: &Path) -> Result<Vec<Event>, StoreError> {
-        if !path.exists() {
-            return Ok(Vec::new());
+        let text = std::fs::read_to_string(path).map_err(StoreError::Io)?;
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(corrupt("unterminated final event"));
         }
-
-        let file = File::open(path).map_err(StoreError::Io)?;
-        let reader = BufReader::new(file);
-        let mut events = Vec::new();
-
-        for (idx, line) in reader.lines().enumerate() {
-            let line = line.map_err(StoreError::Io)?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let event = serde_json::from_str::<Event>(&line).map_err(|e| {
-                StoreError::CorruptLog(format!("Line {}: {e} (content: {line})", idx + 1))
-            })?;
-            events.push(event);
-        }
-
-        Ok(events)
+        text.lines()
+            .map(|line| serde_json::from_str(line).map_err(StoreError::Serialization))
+            .collect()
     }
 
-    /// Returns the filesystem path to the underlying log file.
     pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
-/// Reconstructs a canonical [`Session`] in-memory state from an immutable event stream.
-///
-/// ## Deterministic Replay:
-/// This function is the pure `fold` reduction over the event history:
-/// 1. Verifies the log begins with an initial [`EventKind::Task`].
-/// 2. Iterates chronologically through every event:
-///    - `ModelDecision`: Increments step counter and records proposed action.
-///    - `ToolResult`: Pairs observation with the pending turn and tallies errors.
-///    - `Status`: Sets final execution state (`Completed`, `Failed`, etc.).
-///
-/// If an agent crashes midway through execution, replaying the event log recovers
-/// the exact execution state at the moment of the crash.
+fn corrupt(message: &str) -> StoreError {
+    StoreError::CorruptLog(message.into())
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Serialization(error)
+    }
+}
+
+/// Enforce request → proposal → intent → outcome. A final proposal is
+/// itself the intent to check evidence, including any authorized test run.
 pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
-    if events.is_empty() {
-        return Err(StoreError::CorruptLog("Event log is empty".to_string()));
+    use EventKind::*;
+    let first = events.first().ok_or_else(|| corrupt("empty journal"))?;
+    if first.kind != Task || first.id != 1 || first.payload["version"] != 2 {
+        return Err(corrupt("expected v2 task, older journals are inspection only"));
     }
-
-    // Invariant: The first event in any valid trace must be the initial Task declaration
-    let first_event = &events[0];
-    if first_event.kind != EventKind::Task {
-        return Err(StoreError::CorruptLog(
-            "First event must be EventKind::Task".to_string(),
-        ));
+    let mut s: Session = serde_json::from_value(first.payload.clone())?;
+    if s.status != RunStatus::Running
+        || !s.turns.is_empty()
+        || !s.events.is_empty()
+        || s.model_id.is_none()
+        || s.deadline_ms.is_none()
+        || s.authority.is_none()
+    {
+        return Err(corrupt("invalid initial session"));
     }
-
-    let task = first_event
-        .payload
-        .get("task")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| StoreError::CorruptLog("Task payload missing 'task' field".to_string()))?
-        .to_string();
-
-    let mut session = Session::new("replayed-session", task, 10);
-    session.events = events.to_vec();
-    session.turns.clear();
-
-    let mut current_turn: Option<Turn> = None;
-
-    for event in events {
-        match event.kind {
-            EventKind::Task => {}
-            EventKind::ModelDecision => {
-                let decision: Decision = serde_json::from_value(event.payload.clone())
-                    .map_err(StoreError::Serialization)?;
-
-                session.budget.increment_step();
-                let step = session.budget.current_step;
-
-                let is_final = matches!(decision, Decision::Final { .. });
-                let turn = Turn {
-                    step,
-                    decision,
-                    observation: None,
-                };
-                if is_final {
-                    session.turns.push(turn);
-                    session.status = RunStatus::Completed;
-                } else {
-                    current_turn = Some(turn);
-                }
-            }
-            EventKind::ToolResult => {
-                let obs = event
-                    .payload
-                    .get("observation")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                let is_error = event
-                    .payload
-                    .get("is_error")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                if is_error {
-                    session.budget.record_failure();
-                }
-
-                // Attach observation to the pending turn and commit it to session turns
-                if let Some(mut turn) = current_turn.take() {
-                    turn.observation = Some(obs);
-                    session.turns.push(turn);
-                }
-            }
-            EventKind::Status => {
-                if let Some(status_val) = event.payload.get("status") {
-                    if let Ok(status) = serde_json::from_value::<RunStatus>(status_val.clone()) {
-                        session.status = status;
-                    }
-                }
-            }
-            EventKind::ToolCall => {
-                // If explicitly recorded as ToolCall event, ensure current_turn tracks it if not already tracked
-            }
-            EventKind::Final => {
-                session.status = RunStatus::Completed;
-            }
+    let initial_limit = s.budget.max_steps;
+    let mut last = Task;
+    let mut pending = None;
+    let mut unresolved = false;
+    let mut delegated = false;
+    for (i, event) in events.iter().enumerate().skip(1) {
+        if event.id != i as u64 + 1
+            || s.status != RunStatus::Running
+            || (unresolved && event.kind != Status)
+        {
+            return Err(corrupt("nonsequential or post-terminal event"));
         }
+        let p = &event.payload;
+        let between = matches!(last, Task | ToolResult | Rejected | ModelError);
+        match event.kind {
+            ModelRequest if between && !s.budget.is_exhausted() => {
+                s.budget.increment_step();
+                if p["step"] != s.budget.current_step {
+                    return Err(corrupt("bad request charge"));
+                }
+            }
+            Usage if last == ModelRequest => {}
+            ModelDecision if last == Usage => {
+                pending = Some(serde_json::from_value::<Decision>(p.clone())?);
+            }
+            ToolCall if last == ModelDecision => {
+                let Some(Decision::ToolCall { call_id, name, .. }) = &pending else {
+                    return Err(corrupt("intent without action"));
+                };
+                if p["call_id"] != *call_id {
+                    return Err(corrupt("intent ID mismatch"));
+                }
+                delegated |= name == "spawn" || name == "launch_harness";
+            }
+            Final if last == ModelDecision => {
+                let Some(decision @ Decision::Final { .. }) = pending.take() else {
+                    return Err(corrupt("missing final proposal"));
+                };
+                if p != &serde_json::to_value(&decision)? {
+                    return Err(corrupt("final mismatch"));
+                }
+                s.turns.push(Turn { step: s.budget.current_step, decision, observation: None });
+                s.status = RunStatus::Completed;
+            }
+            ToolResult | Rejected | ModelError => {
+                let step = s.budget.current_step;
+                let decision = match (event.kind, last, pending.take()) {
+                    (ToolResult, ToolCall, Some(d @ Decision::ToolCall { .. }))
+                        if p["call_id"] == serde_json::to_value(&d)?["call_id"] =>
+                    {
+                        d
+                    }
+                    (Rejected, ModelDecision, Some(d @ Decision::Final { .. })) => d,
+                    (ModelError, Usage | ModelRequest, None) => feedback(step),
+                    _ => return Err(corrupt("outcome does not match pending decision")),
+                };
+                let observation = serde_json::from_value::<String>(p["observation"].clone())?;
+                unresolved = serde_json::from_value(p["unresolved"].clone())?;
+                let failed: bool = serde_json::from_value(p["is_error"].clone())?;
+                if !failed && event.kind != ToolResult {
+                    return Err(corrupt("missing error charge"));
+                }
+                if failed {
+                    s.budget.record_failure();
+                }
+                s.budget.max_steps = serde_json::from_value(p["max_steps"].clone())?;
+                if s.budget.max_steps > initial_limit
+                    || s.budget.max_steps < step
+                    || (!delegated && s.budget.max_steps != initial_limit)
+                {
+                    return Err(corrupt("invalid step reservation"));
+                }
+                s.plan = serde_json::from_value(p["plan"].clone())?;
+                s.context_steps = serde_json::from_value(p["context_steps"].clone())?;
+                s.turns.push(Turn { step, decision, observation: Some(observation) });
+            }
+            Status => {
+                s.status = serde_json::from_value(p["status"].clone())?;
+                if !matches!(s.status, RunStatus::Failed | RunStatus::BudgetExhausted) {
+                    return Err(corrupt("only a verified final can complete"));
+                }
+            }
+            _ => return Err(corrupt("invalid event order")),
+        }
+        last = event.kind;
     }
+    if s.status == RunStatus::Running
+        && (delegated || unresolved || !matches!(last, Task | ToolResult | Rejected | ModelError))
+    {
+        s.status = RunStatus::Failed;
+    }
+    s.events = events.to_vec();
+    Ok(s)
+}
 
-    Ok(session)
+// A display turn for the next request. No fictitious action enters the journal.
+pub(crate) fn feedback(step: usize) -> Decision {
+    Decision::tool_call(format!("error-{step}"), "model_error", serde_json::json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{context::ContextConfig, controller::run_with_store, model::FakeModel};
+
+    #[test]
+    fn failed_sync_path_disables_writer_before_any_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let mut store = JsonlStore::new(&path).unwrap();
+        // Substitute a read-only handle so a real write fails on every OS.
+        store.writer = File::open(&path).unwrap();
+        let mut session = Session::new("fail", "No effect", 2);
+        let mut script = FakeModel::from_decisions(vec![Decision::tool_call(
+            "c",
+            "write",
+            serde_json::json!({}),
+        )]);
+        let status = run_with_store(
+            &mut session,
+            &mut script,
+            &[],
+            &ContextConfig::default(),
+            &mut store,
+            |_, _| panic!(),
+        );
+        assert_eq!(status, RunStatus::Failed);
+        assert!(store.failed);
+        assert_eq!(session.budget.current_step, 0);
+        assert!(session.events.is_empty());
+    }
 }
