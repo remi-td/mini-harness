@@ -2,6 +2,7 @@ FROM rust:1.94-bookworm AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY fixtures ./fixtures
 RUN cargo build --locked --release --bin mini-harness
 
 FROM rust:1.94-bookworm

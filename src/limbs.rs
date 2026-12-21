@@ -390,17 +390,16 @@ pub fn demo_at(durable: &Path) -> Result<(), String> {
     let computer = tempfile::tempdir().map_err(|e| e.to_string())?;
     let local = LocalComputer::new(computer.path()).map_err(|e| e.to_string())?;
     let files = [
-        ("Cargo.toml","[package]\nname = \"reconcile\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\narithmetic = { path = \"arithmetic\" }\n"),
-        ("Cargo.lock","version = 4\n\n[[package]]\nname = \"arithmetic\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"reconcile\"\nversion = \"0.1.0\"\ndependencies = [\n \"arithmetic\",\n]\n"),
-        ("src/main.rs","fn main() { let a = std::env::args().nth(1).unwrap(); let (expected, actual) = a.split_once(',').unwrap(); println!(\"{}\", arithmetic::difference(expected.parse().unwrap(), actual.parse().unwrap()).unwrap()); }\n"),
-        ("README.md","Discrepancy in cents: reconcile expected,actual\n"),
-        ("arithmetic/Cargo.toml","[package]\nname = \"arithmetic\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
-        ("arithmetic/src/lib.rs","pub fn difference(expected: i64, actual: i64) -> Option<i64> { actual.checked_sub(expected) }\n#[test] fn signed() { assert_eq!(difference(-10,-15),Some(-5)); }\n"),
+        ("Cargo.toml", include_str!("../fixtures/reconcile/Cargo.toml")),
+        ("Cargo.lock", include_str!("../fixtures/reconcile/Cargo.lock")),
+        ("src/main.rs", include_str!("../fixtures/reconcile/src/main.rs")),
+        ("README.md", include_str!("../fixtures/reconcile/README.md")),
+        ("arithmetic/Cargo.toml", include_str!("../fixtures/reconcile/arithmetic/Cargo.toml")),
     ];
     // Delegate the arithmetic package to an independent child controller.
     // The parent receives the exact child artifact and integrates it into
     // the candidate before the publication session starts.
-    let arithmetic_source = files[5].1;
+    let arithmetic_source = include_str!("../fixtures/reconcile/arithmetic/src/lib.rs");
     let child = FakeModel::from_decisions(vec![
         Decision::tool_call(
             "write",
@@ -410,10 +409,22 @@ pub fn demo_at(durable: &Path) -> Result<(), String> {
         Decision::final_answer("Arithmetic library written"),
     ]);
     let mut parent_model = FakeModel::from_decisions(vec![
-        Decision::tool_call("spawn","spawn",json!({"subtask":"Implement checked signed-cent difference","max_steps":3,"path":"lib.rs","expected":"pub fn difference"})),
-        Decision::tool_call("join","join",json!({"id":"child-1","destination":"arithmetic/src/lib.rs"})),
+        Decision::tool_call(
+            "spawn",
+            "spawn",
+            json!({
+                "subtask":"Implement checked signed-cent difference",
+                "max_steps":3,"path":"lib.rs","expected":"pub fn difference"
+            }),
+        ),
+        Decision::tool_call(
+            "join",
+            "join",
+            json!({"id":"child-1","destination":"arithmetic/src/lib.rs"}),
+        ),
         Decision::final_answer("Arithmetic contribution integrated"),
-    ]).with_children(vec![child]);
+    ])
+    .with_children(vec![child]);
     let mut parent = Session::new("delegate", "Develop arithmetic capability", 8).with_acceptance(
         crate::types::AcceptanceCriteria::FileContains {
             path: "arithmetic/src/lib.rs".into(),
@@ -439,7 +450,6 @@ pub fn demo_at(durable: &Path) -> Result<(), String> {
     }
     let mut decisions: Vec<_> = files
         .iter()
-        .take(5)
         .enumerate()
         .map(|(i, (path, content))| {
             Decision::tool_call(
@@ -547,7 +557,12 @@ fn develop(
     model: &mut dyn Model,
     steps: usize,
 ) -> Result<String, String> {
-    let task="Complete the signed-cent Rust package in this workspace. Create or reuse Cargo.toml, Cargo.lock v4, README.md, src/main.rs, arithmetic/Cargo.toml and arithmetic/src/lib.rs. Root reconcile depends on the arithmetic library by path. Both edition 2021 version 0.1.0. Test checked signed i64 subtraction in the library. Print only actual minus expected for one expected,actual argument. Call publish to validate, then finish on success.";
+    let task = "Complete the signed-cent Rust package in this workspace. \
+        Create or reuse Cargo.toml, Cargo.lock v4, README.md, src/main.rs, arithmetic/Cargo.toml and arithmetic/src/lib.rs. \
+        Root reconcile depends on the arithmetic library by path. \
+        Both edition 2021 version 0.1.0. Test checked signed i64 subtraction in the library. \
+        Print only actual minus expected for one expected,actual argument. \
+        Call publish to validate, then finish on success.";
     let mut session = Session::new("develop", task, steps);
     let mut path = durable.join("development.jsonl");
     if path.exists() {
