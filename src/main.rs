@@ -169,7 +169,7 @@ fn main() {
             if execution_ssh.is_some() && execution_ssh == scratch_ssh { eprintln!("Use separate execution and scratch workers"); std::process::exit(1); }
             let scratch = scratch_ssh.map(|host|mini_harness::ssh::SshComputer::new(host).expect("invalid SSH host"));
             let execution=execution_ssh.map(|host|mini_harness::ssh::SshComputer::new(host).expect("invalid SSH host"));
-            match mini_harness::limbs::reuse_on_computer(&repository,&revision,&input,&mut model,&journal,execution.as_ref(),scratch.as_ref()) {
+            match mini_harness::limbs::reuse_on_computer(&repository,&revision,&input,model.as_mut(),&journal,execution.as_ref(),scratch.as_ref()) {
                 Ok(evidence)=>println!("{evidence}"),
                 Err(error)=>{eprintln!("{error}");std::process::exit(1);}
             }
@@ -177,7 +177,7 @@ fn main() {
         Commands::Morph {durable,ssh,max_steps,model} => {
             let computer=mini_harness::ssh::SshComputer::new(ssh).expect("invalid SSH host");
             let mut model=get_model(true,model,vec![]);
-            match mini_harness::limbs::develop_remote(&durable,&computer,&mut model,max_steps) {Ok(revision)=>println!("Published {revision}"),Err(e)=>{eprintln!("{e}");std::process::exit(1);}}
+            match mini_harness::limbs::develop_remote(&durable,&computer,model.as_mut(),max_steps) {Ok(revision)=>println!("Published {revision}"),Err(e)=>{eprintln!("{e}");std::process::exit(1);}}
         }
         Commands::Eval => {
             println!("Running mini-harness benchmark evaluation...");
@@ -248,7 +248,7 @@ fn run_demo_1(live: bool, model_override: Option<String>) {
     let mut model = get_model(live, model_override, scripted);
 
     let start = std::time::Instant::now();
-    let status = run(&mut session, &mut model, |name, args| {
+    let status = run(&mut session, model.as_mut(), |name, args| {
         println!("  -> [Harness Tool Dispatch] name={name}, args={args}");
         if name == "read_file" {
             Ok(r#"{"db_host": "localhost", "db_pass": "s3cr3t_p@ss!"}"#.to_string())
@@ -290,7 +290,7 @@ fn run_demo_2(live: bool, model_override: Option<String>) {
 
     let mut model = get_model(live, model_override, scripted);
     let start = std::time::Instant::now();
-    let status = run(&mut session, &mut model, |name, args| {
+    let status = run(&mut session, model.as_mut(), |name, args| {
         registry
             .dispatch(name, args, &granted_caps, &computer)
             .map_err(|e| e.to_string())
@@ -326,7 +326,7 @@ fn run_demo_3(live: bool, model_override: Option<String>) {
     let start = std::time::Instant::now();
     let status = run_with_store(
         &mut session,
-        &mut model,
+        model.as_mut(),
         registry.specs(),
         &context_cfg,
         &mut store,
@@ -397,7 +397,7 @@ fn run_demo_4(live: bool, model_override: Option<String>) {
     let start = std::time::Instant::now();
     let status = run_with_verification(
         &mut session,
-        &mut model,
+        model.as_mut(),
         &registry,
         &context_cfg,
         &mut store,

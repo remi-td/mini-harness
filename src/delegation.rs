@@ -49,7 +49,7 @@ impl Children {
         cancellation: &AtomicBool,
         slots: &crate::controller::ModelSlots,
         session: &mut Session,
-        model: &mut impl Model,
+        model: &mut (impl Model + ?Sized),
         name: &str,
         args: &Value,
         caps: &HashSet<Capability>,
@@ -151,7 +151,7 @@ impl Children {
                     .as_millis();
                 let status = run_child(
                     &mut child_session,
-                    &mut child_model,
+                    child_model.as_mut(),
                     &ToolRegistry::new(),
                     &ContextConfig::default(),
                     &mut store,

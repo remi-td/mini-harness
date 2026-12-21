@@ -638,7 +638,7 @@ pub fn invoke_remote(
 
 /// Let a model develop the reconciliation package on an isolated SSH worker.
 /// Validation and compilation of model-written code occur only on that worker.
-pub fn develop_remote<M: crate::model::Model>(
+pub fn develop_remote<M: crate::model::Model + ?Sized>(
     durable: &Path,
     computer: &crate::ssh::SshComputer,
     model: &mut M,
@@ -744,7 +744,7 @@ pub fn develop_remote<M: crate::model::Model>(
 }
 
 /// Verify a fresh frozen model session against independently computed signed cents.
-pub fn reuse<M: crate::model::Model>(
+pub fn reuse<M: crate::model::Model + ?Sized>(
     repository: &Path,
     revision: &str,
     input: &str,
@@ -756,7 +756,7 @@ pub fn reuse<M: crate::model::Model>(
 
 /// Frozen capabilities can coexist with separately authorized temporary Rust
 /// computation on an isolated, pre-provisioned remote worker.
-pub fn reuse_with_scratch<M: crate::model::Model>(
+pub fn reuse_with_scratch<M: crate::model::Model + ?Sized>(
     repository: &Path,
     revision: &str,
     input: &str,
@@ -775,7 +775,7 @@ pub fn reuse_with_scratch<M: crate::model::Model>(
     )
 }
 
-pub fn reuse_on_computer<M: crate::model::Model>(
+pub fn reuse_on_computer<M: crate::model::Model + ?Sized>(
     repository: &Path,
     revision: &str,
     input: &str,

@@ -34,7 +34,7 @@
 //!    - *Central Question*: How does an agent work beyond short chat transcripts?
 //!    - *Key Concepts*: Event-sourcing over transcripts, append-only [`JsonlStore`](crate::store::JsonlStore),
 //!      recorded-state replay via [`replay_session`](crate::store::replay_session), session resumption after crashes,
-//!      trust-ordered bounded context compaction ([`build_context`](crate::context::build_context)),
+//!      trust-ordered bounded context compaction ([`build_messages`](crate::context::build_messages)),
 //!      and multi-faceted stopping rules (step limits + error threshold budgets).
 //!
 //! 4. **[Session 4: Long Work and Proof](crate::plan)** (`sessions/04-long-work-and-proof.md`)

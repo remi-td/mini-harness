@@ -95,7 +95,7 @@ impl Plan {
     /// Formats the plan as a clean, human- and LLM-readable ASCII checklist.
     ///
     /// This summary is injected directly into Layer 3 of the prompt context
-    /// (see [`crate::context::build_context`]) so the agent always sees its roadmap.
+    /// (see [`crate::context::build_messages`]) so the agent always sees its roadmap.
     pub fn render_summary(&self) -> String {
         if self.items.is_empty() {
             return "No active plan.".to_string();

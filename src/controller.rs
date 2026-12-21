@@ -127,7 +127,7 @@ fn run_loop<M, E, V>(
     slots: &ModelSlots,
 ) -> RunStatus
 where
-    M: Model,
+    M: Model + ?Sized,
     E: FnMut(&mut Session, &mut M, &str, &serde_json::Value) -> Result<String, String>,
     V: FnMut(&str) -> Result<(), String>,
 {
@@ -199,7 +199,7 @@ where
         session.budget.increment_step();
         if !record_event(session, &mut store, EventKind::ModelRequest, serde_json::json!({"budget":session.budget})) { return session.status; }
         let remaining = std::time::Duration::from_millis(session.deadline_ms.unwrap_or_else(now_ms).saturating_sub(now_ms()));
-        let decision_res = model.complete_bounded(&messages, tools, remaining).map(|completion| {
+        let decision_res = model.complete(&messages, tools, remaining).and_then(|completion| {
             record_event(session, &mut store, EventKind::Usage, serde_json::to_value(completion.usage).expect("serializable usage"));
             completion.decision
         });
@@ -361,7 +361,7 @@ where
 /// Minimal Inversion of Control execution loop (Session 1).
 pub fn run<M, F>(session: &mut Session, model: &mut M, mut execute_tool: F) -> RunStatus
 where
-    M: Model,
+    M: Model + ?Sized,
     F: FnMut(&str, &serde_json::Value) -> Result<String, String>,
 {
     run_loop(
@@ -388,7 +388,7 @@ pub fn run_with_store<M, F>(
     execute_tool: F,
 ) -> RunStatus
 where
-    M: Model,
+    M: Model + ?Sized,
     F: FnMut(&str, &serde_json::Value) -> Result<String, String>,
 {
     run_with_proof(session,model,tools,context_cfg,store,execute_tool, |_| Ok(()))
@@ -405,7 +405,7 @@ pub fn run_with_proof<M, F, V>(
     verify: V,
 ) -> RunStatus
 where
-    M: Model,
+    M: Model + ?Sized,
     F: FnMut(&str, &serde_json::Value) -> Result<String, String>,
     V: FnMut(&str) -> Result<(), String>,
 {
@@ -434,7 +434,7 @@ pub fn run_with_verification<M, C>(
     granted_caps: &HashSet<Capability>,
 ) -> RunStatus
 where
-    M: Model,
+    M: Model + ?Sized,
     C: Computer,
 {
 
@@ -442,7 +442,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_child<M: Model, C: Computer>(
+pub(crate) fn run_child<M: Model + ?Sized, C: Computer>(
     session: &mut Session, model: &mut M, registry: &ToolRegistry, context_cfg: &ContextConfig,
     store: &mut JsonlStore, computer: &C, granted_caps: &HashSet<Capability>,
     depth: usize, cancellation: &std::sync::atomic::AtomicBool, slots: &ModelSlots,
