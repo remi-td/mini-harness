@@ -1,5 +1,29 @@
 # 4 · Long work and proof
 
+## When a single thread of work is not enough
+
+A long task can outlast the model's immediate context, include independent subtasks, and appear finished while important work remains. For example, changing a service port may require finding the setting, editing it, and checking the resulting configuration. A model saying “done” is a claim, not evidence that the file changed. Without external checks, plausible prose can hide a failed action.
+
+A plan is one possible coordination aid: it gives a compact place to record intended work and progress. Mandatory plans can waste requests or prematurely lock in a strategy; no plan can make long work harder to coordinate. Mini-Harness permits a model to update a checklist but does not require one or treat it as proof. Remaining steps, time and failure allowance matter independently of the checklist: if the remaining budget cannot plausibly cover validation, continuing may produce an unverified claim. The controller enforces actual limits; feasibility judgments remain a matter for the agent or operator.
+
+Delegation addresses a different problem. A child session receives a subtask and its own context, so unrelated details need not crowd the parent's working view. Independent children can reason and act concurrently, potentially reducing elapsed time. But decomposition can be wrong, work can overlap, results need integration, and parallel calls consume shared resources. Separate workspaces prevent accidental file collisions; they do not automatically reconcile conflicting edits. A child result is evidence to inspect, not authority to change the parent's environment without checks.
+
+## Functional contract for long work
+
+A delegation service takes a task, bounded resources, inherited authority and any selected input files; it returns a handle and later a status or result. A child must not obtain grants or a deadline beyond its parent. Reserved steps cannot simultaneously be spent by the parent; unused reservation is returned on join. The parent must explicitly integrate a checked artifact, and cancellation must propagate to descendants. Failure, missing results or ambiguous effects must be visible. Acceptance tests should check isolation, resource accounting, denial of escalation, cleanup and actual artifact contents. Recursive invocation is a design choice: using the same controller for parent and child avoids a separate reasoning machinery, but still requires coordination code.
+
+An acceptance verifier takes a proposed final result and independently checks a configured condition against evidence. It accepts or rejects with feedback; a rejection leaves the task running within its limits. It is not an oracle: a substring check can pass an invalid configuration, and tests only cover their cases. The ordinary live `run` has no task-specific external acceptance rule, so completion there is not a general correctness guarantee. For stronger assurance choose checks appropriate to the task, such as parsing the actual configuration and testing the service.
+
+## Structure, discovery and reuse
+
+Minimalism does not mean no structure. **Constitutional structure** fixes authority, budgets and acceptance; **enabling structure** offers optional plans, tools and delegation; **emergent structure** consists of useful procedures discovered and retained as executable packages. Bind authority early, choose strategy late, retain what works and verify it against reality. These are design principles, not proofs that specialization or planning is always harmful. Sutton's [Bitter Lesson](http://www.incompleteideas.net/IncIdeas/BitterLesson.html) motivates questioning hand-built strategy, while leaving room to test useful structure.
+
+A morphable session in the scoped reconciliation experiment can develop a candidate and, subject to grants and checks, publish it. A frozen session uses a pinned revision without publication; separately authorized scratch execution is a different permission. The example verifies package tests and specific input/output cases before publication. This does not establish that the package generalizes to arbitrary tasks. The broader idea that retained capabilities reduce repeated inference or improve stability is a hypothesis; development, review, compilation and maintenance may cost more than reuse saves. There is no general evolution engine or capability registry here.
+
+## Experiment: parallelism and proof
+
+Run the scripted evaluation below, then compare a sequential variant with the same child tasks, permissions and total step allowance. Measure elapsed time, correct integrated artifacts, failures and total requests. The scripted delays demonstrate overlap; they do not establish live-model speedup. For live trials repeat tasks and independently grade final artifacts, including integration failures. Separately compare an unchecked final with the file condition in the demo; then design a stronger parser-based check. Passing either check demonstrates only the properties that check actually measures.
+
 **How can one loop coordinate parallel reasoning, retain useful results and stop responsibly?** In 85 minutes you will reject a premature answer, inspect two overlapping child sessions and verify what a frozen descendant can do.
 
 ## Reject a plausible answer · 20 minutes

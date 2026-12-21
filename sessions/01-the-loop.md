@@ -1,8 +1,28 @@
 # 1 · The loop
 
+## Why a loop?
+
+A language model receives a context (the text and structured messages supplied for one inference) and predicts a continuation. During that inference it does not independently open files, notice changes, or decide to run itself again. A chat user can act as the missing link: ask a question, execute a suggested command, paste the result, and ask again. An agent harness automates that interaction. The model supplies adaptable decisions; the surrounding program controls when to ask, what actions can happen, what observations return, and when to stop. Agency here is a property of the whole feedback system, not a special power of the model.
+
+Suppose we want the port in `service.conf`. A single answer without the file may be a guess. A loop can ask to read it, receive `PORT=3000`, and then answer using that observation. It can also receive an error and try another approach. The loop does not guarantee a correct answer: the observation could be misleading, the model could misread it, and an acceptance check could be too weak.
+
+We could let a person mediate every action, use an application-specific fixed sequence, or use a model to choose each next action. Human mediation gives direct oversight but needs attention; a fixed sequence is predictable but brittle when the task varies. The model-driven loop trades that rigidity for variable behavior and the need for independently enforced limits. This lesson builds the smallest useful version; the following sessions add authority, durable continuity, and verification.
+
+## Specify the behavior before choosing types
+
+A controller accepts an objective, a model interface, an action interface and limits. It returns a status and a history of decisions and observations. While running, it constructs a request from available state, charges a request, asks for a decision, and either executes an allowed action or evaluates a proposed final answer. An action result becomes an observation for a later request. The controller owns transitions and limits; the model proposes actions and answers but cannot grant itself authority. On malformed output the controller records feedback when recovery is possible; on exhausted budget or unrecoverable failure it stops. An acceptable implementation must not execute a final answer as an action, exceed its request allowance, or claim that a proposed answer is verified merely because it parses.
+
+The functional protocol can be represented in many ways. Mini-Harness uses a typed `Decision` with `ToolCall` and `Final` variants. A *tool call* is a structured request, not the action itself. The live adapter can receive provider-native function calls; the demonstration below uses JSON decisions instead. Types make cases explicit for the controller, but do not make arguments safe or results true. A session stores the objective, status, budget and turns outside the model. Consult the [Rust companion](rust-companion-guide.md#lab-1) when enums, traits or ownership are unfamiliar.
+
+A deterministic fake model returns a scripted sequence. It lets us test the loop without network access or unpredictable model behavior; it does not demonstrate that a model understood an observation. A live evaluation measures the combined model, prompt, tools and environment, so comparisons need repeated trials and independent checks. [ReAct](https://arxiv.org/abs/2210.03629) provides research context for interleaving reasoning and actions; this simple loop is not a reproduction of that paper's evaluation.
+
+## Experiment: does an observation change the answer?
+
+Hold the task and file contents constant. First ask for the port without providing the file; then use a loop that reads it before answering. Record whether each answer matches the actual file, number of requests and any failures. Repeat with changed ports and independently checked answers. A scripted fake verifies that the controller passes through the steps, but because its answer is predetermined it cannot test adaptation. A paid live comparison can test adaptation on those cases, not prove general intelligence. The following offline exercise makes that distinction visible.
+
 **How does an LLM become an agent?** In 65 minutes you will connect two model decisions with one observation, then break the connection and see what the controller can still establish.
 
-## Run before reading · 10 minutes
+## Run the loop · 10 minutes
 
 From the repository root, follow the [setup](../README.md#try-it) and run
 

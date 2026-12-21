@@ -1,5 +1,25 @@
 # 2 · The action boundary
 
+## From a request to an effect
+
+The loop can propose a file read, but a proposal is only data. Someone must interpret it, decide whether it is allowed, and perform it. Without that boundary a mistaken or manipulated model could modify unrelated files, run programs with the operator's privileges, or flood its own context with output. Instructions such as “stay in this directory” are useful guidance, but do not themselves enforce a limit.
+
+A **tool contract** describes the name, inputs and outputs of an operation. A **capability grant** determines whether this session is authorized to request it. These answer different questions: a perfectly well-formed write can still be forbidden. The **computer** supplies files and execution; it is a replaceable resource assigned to a session, not the intelligence or the session itself. Untrusted file contents can also contain instructions intended to redirect the model; treating them as observations does not make them authority.
+
+Specialized tools can validate narrow operations and give clear errors, but the designer must anticipate useful tasks. General execution lets an agent compose programs and libraries for tasks no one predeclared, but executing a package also executes its build scripts and tests with the worker's privileges. Mini-Harness explores a small vocabulary: File for inspecting and changing files, Search for finding text, and Run for executing a workspace Rust package. These do not replace the separately granted test and control operations. A reusable executable package, called a **limb**, can combine functions, data, documentation and tests; its interface is a convention, not a security boundary.
+
+## Functional contract
+
+The action boundary receives a requested operation, arguments, session grants and an assigned computer. It returns a bounded observation or an explicit error. It must validate operation-specific arguments and check the corresponding grant before dispatch; a denied or malformed request must not perform the requested effect. Workspace file operations must reject escaping paths. Results must be bounded so a large file or process output cannot consume unlimited context. The boundary does not decide the task strategy, prove that outputs are truthful, or make arbitrary executed code safe. A useful acceptance test tries a permitted read, a forbidden write, malformed arguments and a path escape, and verifies that the forbidden effects did not occur.
+
+In this implementation [`ToolRegistry`](../src/tools.rs) routes requests and checks grants; [`LocalComputer`](../src/computer.rs) handles workspace operations. Its path protections and output limits are useful safeguards, not an operating-system sandbox for generated programs. Local code runs with the host user's authority. A separately provisioned worker can constrain identity, filesystem, network and resources; see [worker setup and its limits](../redesign.md). SSH transports requests to a selected worker, but encryption in transit does not itself isolate the remote program. If a connection fails after dispatch, the effect may be unknown rather than safely retryable.
+
+Recording a source revision, dependencies or output hash gives **computational provenance**: evidence of what was built or observed. It is not a security audit or proof that a compromised worker reported honestly. This distinction matters when retained packages are rebuilt in a new environment.
+
+## Experiment: narrow tools or composition?
+
+Use the same small reconciliation inputs for a specialized arithmetic function and the package in the exercise below. Hold expected results and test cases fixed; record implementation effort, execution failures and correctness on unseen signed inputs. The package can compose code and be reused, while a narrow tool may be easier to review and constrain. This fixture is trusted code, so the experiment says nothing about safely running an adversarial package. A live-model comparison would also need equal model budgets, repeated trials and a clear accounting of development cost.
+
 **How can the agent perform an action under bounded authority?** In 75 minutes you will replace the fake file with a temporary workspace, inspect one denial and run a small trusted Rust package.
 
 ## Predict the denial · 10 minutes

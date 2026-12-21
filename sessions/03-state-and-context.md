@@ -1,5 +1,27 @@
 # 3 · State and context
 
+## Continuity without human memory
+
+Each inference sees only the messages supplied to it. A model does not automatically remember a previous request, and even a long conversation is a selected representation rather than an authoritative record of effects. Imagine the process crashes immediately after asking to write a file: a transcript may contain the request but not the result. Repeating it could duplicate an external effect; assuming it succeeded could also be wrong.
+
+We therefore need to separate **operational history**, a record of what the controller attempted and observed, from **working context**, the information selected for the next inference. One option is to keep everything in memory: simple, but lost on a crash. Another is a mutable snapshot: compact, but it can obscure how a state was reached. An append-only event journal records transitions as they happen and can reconstruct state by replaying them. This is one form of event sourcing, a design choice rather than a requirement for agency. It costs storage and requires careful ordering, validation and recovery rules.
+
+## Functional contract for continuity
+
+A durable history accepts ordered task, request, decision, action and outcome records; it returns a reconstructable session or an explicit error. It must distinguish an intended effect from an observed result, reject inconsistent or incomplete records, and avoid re-executing effects during replay. If an effect may have occurred but its result is missing, automatic continuation must not guess. The journal cannot recreate files, provider-private state or processes, nor prove that an external system has not changed. Acceptance means a complete recorded prefix reconstructs the same session, while an ambiguous effect stops recovery.
+
+A context builder accepts the current task, constraints and selected history; it returns a bounded set of messages for the next request. It must preserve the governing task and limits and supply the latest relevant observation. It does not erase the durable journal or increase a budget. A fixed recent window is simple and predictable but may omit an old important fact. Model-selected observations can recover an older detail, but selection itself costs attention and may miss the right evidence. Summaries and retrieval are other possible strategies, each with information-loss and complexity trade-offs. Mini-Harness uses a recent window plus an earlier-action index and optional selection, not unrestricted memory.
+
+The controller charges requests and tracks failures and deadlines independently of context: omitting a previous request from the model's view must not refund it. Token and cost information depends on the provider and can be unknown; a step limit is not a precise money limit.
+
+## What survives what?
+
+An **agent** here is the running model-and-harness system, not necessarily a persistent artificial individual. A **session** binds an objective, limits and its history; a **workspace** holds changeable files; a **computer** provides execution and privileges. They can have different lifetimes. A journal can survive a session process, and a Git revision containing a package can survive a workspace or computer. This is executable functional knowledge: ordinary source, documentation, tests, dependencies and perhaps data. It does not change model weights and is not human autobiographical memory. Rebuilding also depends on the toolchain and available dependencies; portability must be tested, not assumed.
+
+## Experiment: what should remain visible?
+
+Use the same scripted history and budget with the default recent window and with an older step selected. Record which observations reach the next request and whether the journal changes. The test below verifies projection deterministically. To assess task performance, repeat with live models, the same tasks and limits, independently verified answers, and report omitted facts and costs. Better performance on a few examples would not prove that selection is universally superior. The replacement exercise separately tests source retention on fresh directories, not physical host portability.
+
 **How can a session outlive its immediate context and a capability outlive its computer?** In 85 minutes you will reconstruct a session without repeating its actions, then rebuild a program from a retained revision.
 
 ## Look at two kinds of history · 10 minutes
