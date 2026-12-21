@@ -242,8 +242,34 @@ cargo run --locked -- run "Test the Rust project" --ssh worker.example --run-tes
 cargo run --locked -- run "Run the workspace package" --ssh worker.example --generated-code
 ```
 
-Generated-code execution also requires worker-side `MINI_HARNESS_RUN_GENERATED=1`. File operations remain available locally. No SSH host was provisioned during this implementation, so remote connectivity and OS escape tests remain pending. The controller does not provision isolation.
+Generated-code execution also requires worker-side `MINI_HARNESS_RUN_GENERATED=1`. File operations remain available locally. The initial offline implementation used a worker-protocol smoke test. The companion below now provisions a real isolated Linux worker and tests the SSH transport. The general controller still expects a pre-provisioned execution computer.
 
 ### Research pilot
 
 See [redesign.md](redesign.md) for the synthetic task family and experiment design. The offline checks demonstrate the controller mechanics. Live-model cost, generalization, unfamiliarity detection, and security properties across independent computers require further measurements.
+
+### Disposable container worker and live acceptance pilot
+
+The companion uses Docker Desktop or a compatible Docker engine, the Rust 1.94 Linux image, and OpenSSH.
+
+```bash
+# Free deterministic isolation/rebuild test on two freshly created workers
+scripts/worker-pilot
+
+# Or set up one worker for an interactive or live pilot
+scripts/container-worker build
+scripts/container-worker start
+export MINI_HARNESS_SSH_CONFIG="$PWD/misc/container-worker/ssh_config"
+
+# Live model, isolated generated Rust, retained revision and replacement worker
+scripts/live-pilot --morph-only
+scripts/container-worker stop
+```
+
+`container-worker` starts a network-disabled Linux container with a read-only root filesystem. The model's Rust processes use an unprivileged user, bounded CPU, memory, process count and disposable workspace. OpenSSH listens on loopback inside the container. A controller-owned Docker proxy carries the SSH stream without a public port. Only the worker source/build files and the SSH public key enter the container. The provider key and durable repository remain on the host.
+
+The paid pilot reads the key from `.env`, authenticates, checks the selected model's price, and uses a shared ledger under `misc/live-pilot/`. It requires DeepSeek V4.1 Flash, limits request size, output tokens and provider prices, reserves funds before dispatch, and retains reservations for unknown costs. Completed response costs settle those reservations. The pilot has an $0.80 conservative reservation ceiling within the $1 evaluation allowance and a 120-request maximum across retries using the same ledger. Invoking `scripts/live-pilot` with no arguments exercises live loop, file work, frozen reuse and delegation; it also exercises generated Rust if a worker SSH config is set. `--remote-only` selects that case, and `--resume-morph <durable-directory>` tests a new publication session against an existing candidate on the still-running worker.
+
+A live `morph` session can now develop and publish the reconciliation package on an isolated SSH worker. Its exact source snapshot is tested on the worker, returned with source hashes, and committed by the host controller. To invoke that model-written code later, use `reuse --execution-ssh` on a clean worker. Local `invoke` and local `reuse` remain intended for trusted fixture packages.
+
+The follow-up pilot results, retained revision IDs and remaining research questions are in [redesign.md](redesign.md).
