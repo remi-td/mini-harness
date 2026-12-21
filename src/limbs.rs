@@ -223,6 +223,9 @@ impl LimbStore {
         if !policy.morph {
             return Err("morph is false: publication denied".into());
         }
+        if !policy.generated_code {
+            return Err("candidate execution denied".into());
+        }
         if self.revision()? != policy.revision {
             return Err("publication conflict".into());
         }

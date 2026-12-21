@@ -22,7 +22,7 @@ use tempfile::tempdir;
 #[test]
 fn test_evidence_based_completion_rejects_unverified_final() {
     let dir = tempdir().unwrap();
-    let computer = LocalComputer::new(dir.path()).unwrap();
+    let computer = LocalComputer::new(dir.path().join("workspace")).unwrap();
     computer.write_file("status.py", "HEALTHY = False\n").unwrap();
 
     let mut caps = HashSet::new();
@@ -85,7 +85,7 @@ fn test_evidence_based_completion_rejects_unverified_final() {
 #[test]
 fn test_edit_file_rejects_missing_target() {
     let dir = tempdir().unwrap();
-    let computer = LocalComputer::new(dir.path()).unwrap();
+    let computer = LocalComputer::new(dir.path().join("workspace")).unwrap();
     computer.write_file("code.rs", "fn hello() {}\n").unwrap();
 
     let res = computer.edit_file("code.rs", "non_existent_target", "new_code");

@@ -142,6 +142,7 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
     {
         return Err(corrupt("invalid initial session"));
     }
+    let initial_limit = s.budget.max_steps;
     let mut last = Task;
     let mut pending = None;
     let mut unresolved = false;
@@ -207,6 +208,12 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                     s.budget.record_failure();
                 }
                 s.budget.max_steps = serde_json::from_value(p["max_steps"].clone())?;
+                if s.budget.max_steps > initial_limit
+                    || s.budget.max_steps < step
+                    || (!delegated && s.budget.max_steps != initial_limit)
+                {
+                    return Err(corrupt("invalid step reservation"));
+                }
                 s.plan = serde_json::from_value(p["plan"].clone())?;
                 s.context_steps = serde_json::from_value(p["context_steps"].clone())?;
                 s.turns.push(Turn { step, decision, observation: Some(observation) });
@@ -233,4 +240,37 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
 // A display turn for the next request. No fictitious action enters the journal.
 pub(crate) fn feedback(step: usize) -> Decision {
     Decision::tool_call(format!("error-{step}"), "model_error", serde_json::json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{context::ContextConfig, controller::run_with_store, model::FakeModel};
+
+    #[test]
+    fn failed_sync_path_disables_writer_before_any_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let mut store = JsonlStore::new(&path).unwrap();
+        // Substitute a read-only handle so a real write fails on every OS.
+        store.writer = File::open(&path).unwrap();
+        let mut session = Session::new("fail", "No effect", 2);
+        let mut script = FakeModel::from_decisions(vec![Decision::tool_call(
+            "c",
+            "write",
+            serde_json::json!({}),
+        )]);
+        let status = run_with_store(
+            &mut session,
+            &mut script,
+            &[],
+            &ContextConfig::default(),
+            &mut store,
+            |_, _| panic!(),
+        );
+        assert_eq!(status, RunStatus::Failed);
+        assert!(store.failed);
+        assert_eq!(session.budget.current_step, 0);
+        assert!(session.events.is_empty());
+    }
 }

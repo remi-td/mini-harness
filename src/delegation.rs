@@ -8,7 +8,7 @@ use crate::{
     tools::{Capability, ToolRegistry},
     types::{AcceptanceCriteria, RunStatus, Session},
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -48,11 +48,14 @@ impl Children {
         name: &str,
         args: &Value,
         caps: &HashSet<Capability>,
-    ) -> Result<String, String> {
+    ) -> Result<Value, String> {
         if !caps.contains(&Capability::LaunchHarness) {
             return Err("delegation denied".into());
         }
         if name == "spawn" || name == "launch_harness" {
+            if args.get("morph").is_some() || args.get("generated_code").is_some() {
+                return Err("children cannot request publication or execution".into());
+            }
             if self.depth >= 3 || self.children.len() >= 4 {
                 return Err("child limit reached".into());
             }
@@ -112,64 +115,61 @@ impl Children {
             let child = control.child();
             let cancel = child.cancel.clone();
             session.budget.max_steps -= steps;
-            let worker = std::thread::Builder::new().spawn(move || {
-                // Keep the disposable workspace alive through execution and verification.
-                let _workspace = workspace;
-                let started = std::time::Instant::now();
-                let start_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis();
-                let status = child.workspace(
-                    &mut child_session,
-                    child_model.as_mut(),
-                    &ToolRegistry::new(),
-                    &ContextConfig::default(),
-                    &mut store,
-                    &computer,
-                    &child_caps,
-
-                );
-                let artifact = if status == RunStatus::Completed {
-                    Some(
-                        computer.artifact(&path)?,
-                    )
-                } else {
-                    None
-                };
-                let elapsed_ms = started.elapsed().as_millis();
-                let used = child_session.budget.current_step
-                    + steps.saturating_sub(child_session.budget.max_steps);
-                Ok(
-                    serde_json::json!({"status":status,"artifact":artifact,"steps":used,"start_ms":start_ms,"end_ms":start_ms+elapsed_ms,"elapsed_ms":elapsed_ms}),
-                )
-            }).map_err(|e|{session.budget.max_steps+=steps;e.to_string()})?;
+            let worker = std::thread::Builder::new()
+                .spawn(move || {
+                    // Keep the disposable workspace alive through execution and verification.
+                    let _workspace = workspace;
+                    let started = std::time::Instant::now();
+                    let start_ms = crate::controller::now_ms();
+                    let status = child.workspace(
+                        &mut child_session,
+                        child_model.as_mut(),
+                        &ToolRegistry::new(),
+                        &ContextConfig::default(),
+                        &mut store,
+                        &computer,
+                        &child_caps,
+                    );
+                    let artifact = if status == RunStatus::Completed {
+                        Some(computer.artifact(&path)?)
+                    } else {
+                        None
+                    };
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let used = child_session.budget.current_step
+                        + steps.saturating_sub(child_session.budget.max_steps);
+                    Ok(json!({
+                        "status":status,"artifact":artifact,"steps":used,
+                        "start_ms":start_ms,"end_ms":start_ms+elapsed_ms,"elapsed_ms":elapsed_ms
+                    }))
+                })
+                .map_err(|e| {
+                    session.budget.max_steps += steps;
+                    e.to_string()
+                })?;
             self.children
                 .insert(id.clone(), Child { cancel, worker: Some(worker), reserved: steps });
-            return Ok(id);
+            return Ok(json!(id));
         }
         let id = args["id"].as_str().ok_or("missing child id")?;
         let child = self.children.get_mut(id).ok_or("unknown child")?;
         if name == "status" {
-            return Ok(serde_json::json!({"finished":child.worker.as_ref().is_none_or(|w| w.is_finished()),"reserved":child.reserved}).to_string());
+            let finished = child.worker.as_ref().is_none_or(|w| w.is_finished());
+            return Ok(json!({"finished":finished,"reserved":child.reserved}));
         }
         if name == "cancel" {
             child.cancel.store(true, Ordering::Relaxed);
         }
         let worker = child.worker.take().ok_or("child already joined")?;
-        while !worker.is_finished() {
-            if control.stopped(session) {
-                child.cancel.store(true, Ordering::Relaxed);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        // Descendants inspect their ancestor tokens directly. No polling
+        // is needed while the parent waits for a join.
         let result = worker.join().map_err(|_| "child panicked")??;
         let used = result["steps"].as_u64().unwrap_or(child.reserved as u64) as usize;
         session.budget.max_steps += child.reserved.saturating_sub(used);
         if name == "join" && result["status"] != "Completed" {
             return Err(result.to_string());
         }
-        Ok(result.to_string())
+        Ok(result)
     }
 }
 

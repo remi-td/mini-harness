@@ -57,8 +57,9 @@ pub fn execute_with_input(
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || {
             if let (Some(mut pipe), Some(bytes)) = (stdin, input) {
-                let _ = pipe.write_all(bytes);
+                pipe.write_all(bytes)?;
             }
+            Ok::<_, io::Error>(())
         });
         let out = scope.spawn(|| drain(stdout, limit));
         let err = scope.spawn(|| drain(stderr, limit));
@@ -76,7 +77,7 @@ pub fn execute_with_input(
         };
         // Terminate leftover processes holding the pipe open.
         kill_group(pid);
-        let _ = writer.join();
+        writer.join().map_err(|_| io::Error::other("stdin writer panicked"))??;
         let (stdout, a) = out.join().map_err(|_| io::Error::other("stdout reader panicked"))??;
         let (stderr, b) = err.join().map_err(|_| io::Error::other("stderr reader panicked"))??;
         Ok(CommandOutput {

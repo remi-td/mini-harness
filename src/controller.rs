@@ -27,7 +27,7 @@ pub(crate) fn now_ms() -> u64 {
 #[derive(Clone, Default)]
 pub(crate) struct Control {
     pub cancel: Arc<AtomicBool>,
-    pub ancestors: Vec<Arc<AtomicBool>>,
+    ancestors: Vec<Arc<AtomicBool>>,
     active: Arc<Mutex<usize>>,
 }
 
@@ -192,7 +192,7 @@ impl Driver<'_> {
                         break stopped.into();
                     }
                     let result = respond(s, model, &d);
-                    if kind == E::Rejected && result.is_ok() {
+                    if matches!(d, Decision::Final { .. }) && result.is_ok() {
                         if self.control.stopped(s) {
                             break stopped.into();
                         }
@@ -291,6 +291,11 @@ impl Control {
         grants.sort();
         let depth = self.ancestors.len();
         let authority = json!({"capabilities":grants,"workspace":computer.root(),"depth":depth,"window":context.max_recent_turns});
+        // The workspace cannot double as the controller's evidence store.
+        if store.path().canonicalize().is_ok_and(|path| path.starts_with(computer.root())) {
+            s.status = RunStatus::Failed;
+            return s.status;
+        }
         let tools = registry.visible(caps);
         let mut children =
             crate::delegation::Children::new(store.path().with_extension("children"), depth);
@@ -317,27 +322,27 @@ impl Control {
                 let name = name.as_str();
                 if matches!(name, "spawn" | "launch_harness" | "status" | "join" | "cancel") {
                     let result = children.dispatch(self, session, model, name, args, caps)?;
-                    if name == "join" {
-                        if let Some(destination) = args["destination"].as_str() {
-                            let evidence: serde_json::Value =
-                                serde_json::from_str(&result).map_err(|e| e.to_string())?;
-                            let artifact = evidence["artifact"]
-                                .as_str()
-                                .ok_or("child did not return verified artifact")?;
+                    if name == "join" && !self.stopped(session) {
+                        if let Some(path) = args.get("destination") {
+                            let text =
+                                result["artifact"].as_str().ok_or("missing child artifact")?;
                             registry
                                 .dispatch(
                                     "write_file",
-                                    &serde_json::json!({"path":destination,"content":artifact}),
+                                    &json!({"path":path,"content":text}),
                                     caps,
                                     computer,
                                 )
                                 .map_err(|e| e.to_string())?;
                         }
                     }
-                    Ok(result)
+                    Ok(match result {
+                        Value::String(id) => id,
+                        other => other.to_string(),
+                    })
                 } else if name == "context" {
                     let steps = args["steps"].as_array().ok_or("steps must be an array")?;
-                    if steps.len() > context.max_recent_turns {
+                    if steps.len() >= context.max_recent_turns {
                         return Err("context view exceeds limit".into());
                     }
                     let selected = steps

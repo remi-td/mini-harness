@@ -342,3 +342,75 @@ fn worker_requires_execution_permission_even_for_tests() {
         assert!(result.unwrap_err().contains("permission denied"));
     }
 }
+
+#[test]
+fn journal_inside_workspace_is_refused_before_model_dispatch() {
+    use mini_harness::{
+        computer::LocalComputer, controller::run_with_verification, tools::ToolRegistry,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let computer = LocalComputer::new(root.path()).unwrap();
+    let mut store = JsonlStore::new(root.path().join("journal")).unwrap();
+    let mut model = FakeModel::from_decisions(vec![Decision::final_answer("done")]);
+    let mut s = Session::new("x", "task", 3);
+    let status = run_with_verification(
+        &mut s,
+        &mut model,
+        &ToolRegistry::new(),
+        &ContextConfig::default(),
+        &mut store,
+        &computer,
+        &Default::default(),
+    );
+    assert_eq!(status, RunStatus::Failed);
+    assert_eq!(s.budget.current_step, 0);
+}
+
+#[test]
+fn publication_race_preserves_exact_winner_and_rejects_non_commit_pin() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repository");
+    let store = LimbStore::init(&repo).unwrap();
+    let policy =
+        LimbPolicy { revision: store.revision().unwrap(), morph: true, generated_code: true };
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/reconcile");
+    let candidates = ["left", "right"].map(|name| {
+        let dest = root.path().join(name);
+        for file in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "arithmetic/Cargo.toml",
+            "arithmetic/src/lib.rs",
+            "src/main.rs",
+        ] {
+            let target = dest.join(file);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(fixture.join(file), target).unwrap();
+        }
+        std::fs::write(dest.join("README.md"), name).unwrap();
+        dest
+    });
+    let results = std::thread::scope(|scope| {
+        let jobs = candidates
+            .each_ref()
+            .map(|dir| scope.spawn(|| store.publish(&policy, dir, &[("3,8", "5")])));
+        jobs.map(|job| job.join().unwrap())
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+    let winner = results.iter().position(Result::is_ok).unwrap();
+    let revision = store.revision().unwrap();
+    assert_eq!(results[winner].as_ref().unwrap(), &revision);
+    let restored = root.path().join("restored");
+    store.restore(&revision, &restored).unwrap();
+    assert_eq!(
+        std::fs::read(restored.join("README.md")).unwrap(),
+        std::fs::read(candidates[winner].join("README.md")).unwrap()
+    );
+    let tree =
+        Command::new("git").current_dir(&repo).args(["rev-parse", "HEAD^{tree}"]).output().unwrap();
+    let id = String::from_utf8(tree.stdout).unwrap();
+    assert!(store.restore(id.trim(), &root.path().join("bad")).is_err());
+    let successor = LimbPolicy { revision: revision.clone(), ..policy };
+    assert!(store.publish(&successor, &fixture, &[("3,8", "0")]).is_err());
+    assert_eq!(store.revision().unwrap(), revision);
+}
