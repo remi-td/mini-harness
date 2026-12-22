@@ -83,7 +83,7 @@ pub fn build_messages(
     }
     for turn in selected.into_iter().rev() {
         let reply = turn.observation.as_ref().map(|obs| {
-            format!("Untrusted observation at step {}: {}", turn.step, excerpt(obs, 4096))
+            format!("Untrusted observation at step {}: {}", turn.step, observation_excerpt(obs))
         });
         if let Decision::ToolCall { call_id, name, arguments } = &turn.decision {
             let args = arguments.to_string();
@@ -115,4 +115,23 @@ pub fn build_messages(
 
 fn excerpt(text: &str, limit: usize) -> &str {
     &text[..text.floor_char_boundary(limit)]
+}
+
+fn observation_excerpt(observation: &str) -> String {
+    if observation.len() <= 4096 {
+        return observation.to_owned();
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(observation) {
+        if let Some(stdout) = value["stdout"].as_str() {
+            let output =
+                serde_json::json!({"stdout":excerpt(stdout, 2048), "exit_code":value["exit_code"],
+                "source_revision":value["source_revision"], "binary_sha256":value["binary_sha256"]})
+                .to_string();
+            let remaining = 4096usize.saturating_sub(output.len() + 32);
+            let combined =
+                format!("{output}\nFull record excerpt: {}", excerpt(observation, remaining));
+            return excerpt(&combined, 4096).to_owned();
+        }
+    }
+    excerpt(observation, 4096).to_owned()
 }

@@ -169,7 +169,7 @@ cargo test --locked --workspace --manifest-path fixtures/reconcile/Cargo.toml
 cargo metadata --locked --offline --format-version 1 --manifest-path fixtures/reconcile/Cargo.toml
 ```
 
-**Practice.** Find both manifest paths in the metadata and the edge from `reconcile` to `arithmetic`. Compare them with [build](../src/limbs.rs). A lockfile alone cannot recover the contents of a local path dependency.
+**Practice.** Find both manifest paths in the metadata and the edge from `reconcile` to `arithmetic`. Compare them with [Cargo execution](../src/limbs.rs). A lockfile alone cannot recover the contents of a local path dependency.
 
 ## Lab 4
 

@@ -18,7 +18,7 @@ An acceptance verifier takes a proposed final result and independently checks a 
 
 Minimalism does not mean no structure. **Constitutional structure** fixes authority, budgets and acceptance; **enabling structure** offers optional plans, tools and delegation; **emergent structure** consists of useful procedures discovered and retained as executable packages. Bind authority early, choose strategy late, retain what works and verify it against reality. These are design principles, not proofs that specialization or planning is always harmful. Sutton's [Bitter Lesson](http://www.incompleteideas.net/IncIdeas/BitterLesson.html) motivates questioning hand-built strategy, while leaving room to test useful structure.
 
-A morphable session in the scoped reconciliation experiment can develop a candidate and, subject to grants and checks, publish it. A frozen session uses a pinned revision without publication; separately authorized scratch execution is a different permission. The example verifies package tests and specific input/output cases before publication. This does not establish that the package generalizes to arbitrary tasks. The broader idea that retained capabilities reduce repeated inference or improve stability is a hypothesis; development, review, compilation and maintenance may cost more than reuse saves. There is no general evolution engine or capability registry here.
+A morphable session can discover existing packages, develop a candidate and, subject to grants and checks, publish its source tree through the ordinary agent loop. A frozen session uses a pinned revision without publication; separately authorized scratch execution is a different permission. The reconciliation example verifies package tests and independently chosen input/output cases before publication. Ordinary publication tests the Cargo workspaces in the selected tree. For a different domain, authoritative acceptance still comes from the task or a trusted verifier. The broader idea that retained capabilities reduce repeated inference or improve stability is a hypothesis; development, review, compilation and maintenance may cost more than reuse saves. There is no general evolution engine or capability registry here.
 
 ## Experiment: parallelism and proof
 
@@ -88,11 +88,11 @@ cargo run --locked -- reuse "$repo" "$rev" 30,10 --journal "$study/reuse.jsonl"
 git --git-dir="$repo" rev-parse HEAD
 ```
 
-Read [`demo_at`](../src/limbs.rs). A temporary child supplies the library source. Its parent checks for a named function and joins the exact file. That weak check suffices for integration. Publication requires package tests and three controller-specified input/output pairs. A Git lease guards the expected base so competing changes require a fresh review.
+Read [`demo_at`](../src/limb_example.rs). A temporary child supplies the library source. Its parent checks for a named function and joins the exact file. That weak check suffices for integration. Publication requires package tests and three controller-specified input/output pairs. A Git lease guards the expected base so competing changes require a fresh review.
 
 Now inspect `delegation.jsonl`, `development.jsonl` and `frozen.jsonl` in the study directory. The last session tries a direct write, publication, child escalation and a temporary run. Look for four error results followed by a successful pinned invocation for `-10,-15`. The separate `reuse` command checks `30,10` against independent arithmetic and returns evidence for `-20`. Compare the last Git ID with `rev`.
 
-A task child ends at join. A specialized descendant is a fresh session configured with the retained revision. With `morph=false` it has no publication path or writable retained checkout. The default profile also denies temporary execution. A separately provisioned `--scratch-ssh` workspace can allow that computation without granting publication. Local execution assumes a trusted fixture.
+A task child ends at join. A specialized descendant is a fresh session configured with the retained revision. With `morph=false` it cannot publish or change the inherited Git revision. A disposable checkout can be edited in the workspace if file permissions allow it. The default frozen profile also denies temporary execution. A separately provisioned `--scratch-ssh` workspace can allow that computation without granting publication. Local execution assumes a trusted fixture.
 
 ## Test a research claim · 10 minutes
 

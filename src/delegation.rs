@@ -112,6 +112,8 @@ impl Children {
             // executable authority from a remote isolated worker into the host.
             child_caps.remove(&Capability::RunGeneratedCode);
             child_caps.remove(&Capability::RunTests);
+            child_caps.remove(&Capability::Publish);
+            child_caps.remove(&Capability::RunRetained);
             let child = control.child();
             let cancel = child.cancel.clone();
             session.budget.max_steps -= steps;

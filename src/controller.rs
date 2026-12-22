@@ -275,6 +275,57 @@ pub fn run_with_verification(
     Control::default().workspace(s, model, registry, context, store, computer, caps)
 }
 
+/// Run an ordinary session with a pinned capability collection.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_limbs(
+    s: &mut Session,
+    model: &mut dyn Model,
+    registry: &ToolRegistry,
+    context: &ContextConfig,
+    store: &mut JsonlStore,
+    computer: &dyn Computer,
+    caps: &HashSet<Capability>,
+    limbs: &mut crate::limbs::LimbSession<'_>,
+) -> RunStatus {
+    Control::default().workspace_with_limbs(
+        s,
+        model,
+        registry,
+        context,
+        store,
+        computer,
+        caps,
+        Some(limbs),
+        None,
+    )
+}
+
+type LimbVerifier<'a> = dyn Fn(&Session, &crate::limbs::LimbPolicy) -> Result<(), String> + 'a;
+
+/// An educational fixture can impose independent acceptance beyond package tests.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_limbs_checked(
+    s: &mut Session,
+    model: &mut dyn Model,
+    store: &mut JsonlStore,
+    computer: &dyn Computer,
+    caps: &HashSet<Capability>,
+    limbs: &mut crate::limbs::LimbSession<'_>,
+    verify: &LimbVerifier<'_>,
+) -> RunStatus {
+    Control::default().workspace_with_limbs(
+        s,
+        model,
+        &ToolRegistry::new(),
+        &ContextConfig::default(),
+        store,
+        computer,
+        caps,
+        Some(limbs),
+        Some(verify),
+    )
+}
+
 impl Control {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn workspace(
@@ -287,16 +338,53 @@ impl Control {
         computer: &dyn Computer,
         caps: &HashSet<Capability>,
     ) -> RunStatus {
+        self.workspace_with_limbs(s, model, registry, context, store, computer, caps, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn workspace_with_limbs(
+        &self,
+        s: &mut Session,
+        model: &mut dyn Model,
+        registry: &ToolRegistry,
+        context: &ContextConfig,
+        store: &mut JsonlStore,
+        computer: &dyn Computer,
+        caps: &HashSet<Capability>,
+        mut limbs: Option<&mut crate::limbs::LimbSession<'_>>,
+        verify: Option<&LimbVerifier<'_>>,
+    ) -> RunStatus {
+        if let Some(limb) = limbs.as_ref() {
+            if let Err(error) = limb.check_workspace(computer) {
+                eprintln!("{error}");
+                s.status = RunStatus::Failed;
+                return s.status;
+            }
+        }
+        let mut effective_caps = caps.clone();
+        if limbs.as_ref().is_some_and(|limb| !limb.policy.generated_code) {
+            effective_caps.remove(&Capability::RunGeneratedCode);
+            effective_caps.remove(&Capability::RunTests);
+        }
+        if limbs.as_ref().is_some_and(|limb| !limb.policy.morph || !limb.policy.generated_code) {
+            effective_caps.remove(&Capability::Publish);
+        }
+        let caps = &effective_caps;
         let mut grants: Vec<_> = caps.iter().map(|c| format!("{c:?}")).collect();
         grants.sort();
         let depth = self.ancestors.len();
-        let authority = json!({"capabilities":grants,"workspace":computer.root(),"depth":depth,"window":context.max_recent_turns});
+        let mut authority = json!({"capabilities":grants,"workspace":computer.root(),"depth":depth,"window":context.max_recent_turns});
         // The workspace cannot double as the controller's evidence store.
         if store.path().canonicalize().is_ok_and(|path| path.starts_with(computer.root())) {
             s.status = RunStatus::Failed;
             return s.status;
         }
-        let tools = registry.visible(caps);
+        let mut tools = registry.visible(caps);
+        if let Some(limb) = limbs.as_ref() {
+            authority["limb_policy"] = json!(limb.policy);
+            authority["limb_execution_host"] = json!(limb.execution_host());
+            tools.extend(limb.tools(caps));
+        }
         let mut children =
             crate::delegation::Children::new(store.path().with_extension("children"), depth);
         Driver { tools: &tools, context, store: Some(store), control: self, authority }.run(
@@ -317,9 +405,24 @@ impl Control {
                     {
                         return Err("test verification requires execution authority".into());
                     }
-                    return session.acceptance_criteria.verify(&controlled).map(|_| String::new());
+                    session.acceptance_criteria.verify(&controlled)?;
+                    if let (Some(check), Some(limb)) = (verify, limbs.as_ref()) {
+                        check(session, &limb.policy)?;
+                    }
+                    return Ok(String::new());
                 };
                 let name = name.as_str();
+                if matches!(name, "limb_file" | "limb_run" | "limb_checkout" | "cargo" | "publish")
+                {
+                    return limbs.as_mut().ok_or("no limb authority")?.dispatch(
+                        computer,
+                        caps,
+                        name,
+                        args,
+                        session.remaining(),
+                        &self.cancel,
+                    );
+                }
                 if matches!(name, "spawn" | "launch_harness" | "status" | "join" | "cancel") {
                     let result = children.dispatch(self, session, model, name, args, caps)?;
                     if name == "join" && !self.stopped(session) {

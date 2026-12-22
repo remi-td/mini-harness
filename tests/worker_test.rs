@@ -30,6 +30,21 @@ fn retained_revision_on_isolated_worker() {
         evidence["binary_sha256"].as_str().unwrap()
     );
 
+    // Retained execution leaves the workspace empty. Set up an independent
+    // temporary package for the OS authority probes below.
+    assert!(remote.read_file("Cargo.toml", None, None).is_err());
+    remote
+        .write_file(
+            "Cargo.toml",
+            "[package]\nname='scratch-probe'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+    remote
+        .write_file(
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"scratch-probe\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
     // Exercise the real OS authority of generated code, not just path guards.
     let sentinel = local.path().join("controller-only");
     std::fs::write(&sentinel, "controller-only").unwrap();

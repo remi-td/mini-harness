@@ -61,6 +61,15 @@ enum Commands {
         /// Permit generated Rust package execution on an isolated SSH worker.
         #[arg(long, requires = "ssh")]
         generated_code: bool,
+        /// Controller-owned bare Git capability repository (created if morphing).
+        #[arg(long)]
+        limbs: Option<PathBuf>,
+        /// Pin a retained commit (defaults to the current revision).
+        #[arg(long, requires = "limbs")]
+        revision: Option<String>,
+        /// Permit publication of tested capability source, independently of temporary code.
+        #[arg(long, requires = "limbs")]
+        morph: bool,
         /// Permit recursive child sessions with scoped file workspaces.
         #[arg(long)]
         delegate: bool,
@@ -76,14 +85,23 @@ enum Commands {
     Eval,
     #[command(hide = true)]
     Worker,
-    /// Rebuild and invoke a trusted pinned reconciliation package.
+    /// Rebuild and invoke a pinned Cargo executable.
     Invoke {
         repository: PathBuf,
         revision: String,
-        #[arg(allow_hyphen_values = true)]
-        input: String,
+        #[arg(long, default_value = "Cargo.toml")]
+        manifest: String,
+        #[arg(long)]
+        package: Option<String>,
+        #[arg(long)]
+        bin: Option<String>,
+        /// Execute on an isolated worker instead of trusted local execution.
+        #[arg(long)]
+        ssh: Option<String>,
+        #[arg(allow_hyphen_values = true, num_args = 0..)]
+        input: Vec<String>,
     },
-    /// Develop and publish a reconciliation package on an isolated SSH worker.
+    /// Legacy reconciliation lesson: develop and publish on an isolated worker.
     Morph {
         #[arg(long)]
         durable: PathBuf,
@@ -94,7 +112,7 @@ enum Commands {
         #[arg(long)]
         model: Option<String>,
     },
-    /// Use a pinned trusted package in a fresh restricted frozen session.
+    /// Legacy reconciliation lesson: verify a fresh restricted frozen session.
     Reuse {
         repository: PathBuf,
         revision: String,
@@ -141,8 +159,20 @@ fn main() -> Result<()> {
             Some(path) => limbs::demo_at(&path)?,
             None => limbs::demo()?,
         },
-        Invoke { repository, revision, input } => {
-            println!("{}", limbs::invoke(&repository, &revision, input)?)
+        Invoke { repository, revision, manifest, package, bin, ssh, input } => {
+            let worker = ssh.map(SshComputer::new).transpose()?;
+            let store = limbs::LimbStore::open(&repository)?;
+            let request = limbs::CargoRequest { manifest, package, bin, args: input };
+            println!(
+                "{}",
+                store.invoke(
+                    &revision,
+                    &request,
+                    worker.as_ref(),
+                    std::time::Duration::from_secs(60),
+                    &std::sync::atomic::AtomicBool::new(false)
+                )?
+            );
         }
         Morph { durable, ssh, model, max_steps } => {
             let worker = SshComputer::new(ssh)?;
@@ -172,14 +202,29 @@ fn main() -> Result<()> {
             )?;
             println!("{evidence}");
         }
-        Run { task, workspace, ssh, max_steps, model, run_tests, generated_code, delegate } => {
+        Run {
+            task,
+            workspace,
+            ssh,
+            max_steps,
+            model,
+            run_tests,
+            generated_code,
+            delegate,
+            limbs: repository,
+            revision,
+            morph,
+        } => {
             let mut model = OpenRouterModel::from_env(model)?;
             let dir = tempdir()?;
-            let computer: Box<dyn Computer> = match ssh {
-                Some(host) => Box::new(SshComputer::new(host)?),
-                None => Box::new(LocalComputer::new(
-                    workspace.unwrap_or_else(|| dir.path().to_owned()),
-                )?),
+            let remote = ssh.map(SshComputer::new).transpose()?;
+            let local;
+            let computer: &dyn Computer = match &remote {
+                Some(worker) => worker,
+                None => {
+                    local = LocalComputer::new(workspace.unwrap_or_else(|| dir.path().to_owned()))?;
+                    &local
+                }
             };
             let mut caps = HashSet::from([ReadFile, WriteFile, EditFile, SearchText, UpdatePlan]);
             for (enabled, cap) in [
@@ -195,7 +240,35 @@ fn main() -> Result<()> {
             println!("Workspace {:?}\nJournal {:?}", computer.root(), audit);
             let mut session = Session::new("live", task, max_steps);
             let mut store = JsonlStore::new(audit)?;
-            workspace_run(&mut session, &mut model, computer.as_ref(), &caps, &mut store);
+            if let Some(repository) = repository {
+                let retained = if morph && !repository.exists() {
+                    limbs::LimbStore::init(&repository)?
+                } else {
+                    limbs::LimbStore::open(&repository)?
+                };
+                let policy = limbs::LimbPolicy {
+                    revision: revision.unwrap_or(retained.revision()?),
+                    morph,
+                    generated_code,
+                };
+                caps.insert(RunRetained);
+                if morph {
+                    caps.insert(Publish);
+                }
+                let mut anatomy = limbs::LimbSession::new(&retained, policy, remote.as_ref());
+                mini_harness::controller::run_with_limbs(
+                    &mut session,
+                    &mut model,
+                    &ToolRegistry::new(),
+                    &ContextConfig::default(),
+                    &mut store,
+                    computer,
+                    &caps,
+                    &mut anatomy,
+                );
+            } else {
+                workspace_run(&mut session, &mut model, computer, &caps, &mut store);
+            }
             trace(&session)?;
         }
     }

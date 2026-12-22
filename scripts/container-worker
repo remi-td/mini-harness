@@ -27,7 +27,7 @@ case "${1:-}" in
       --security-opt no-new-privileges --cap-drop ALL \
       --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add SYS_CHROOT --cap-add DAC_OVERRIDE \
       --tmpfs /run/sshd:rw,nosuid,nodev,size=8m \
-      --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+      --tmpfs /tmp:rw,exec,nosuid,nodev,size=256m \
       --tmpfs /workspace:rw,exec,nosuid,nodev,uid=10001,gid=10001,size=512m \
       --tmpfs /home/agent:rw,nosuid,nodev,uid=10001,gid=10001,size=16m \
       --mount "type=bind,source=$state/id_ed25519.pub,target=/run/mini-harness/authorized_keys,readonly" \

@@ -4,7 +4,7 @@ What makes a model an agent? Start with a two-turn program that reads a port num
 
 ## Try it
 
-Use a Unix host with Rust and Cargo 1.94 or later, Git and `shasum`. Run from this directory. The first Cargo build may download dependencies. The four scripted demos need no provider account.
+Use a Unix host with Rust and Cargo 1.94 or later and Git. Run from this directory. The first Cargo build may download dependencies. The four scripted demos need no provider account.
 
 ```sh
 cargo run --locked -- demo 1
@@ -48,7 +48,7 @@ flowchart LR
 
 - The [controller](src/controller.rs) owns a [session](src/types.rs), charges requests, checks deadlines and decides when a final answer counts. Independent children run this loop too.
 - The [model](src/model.rs) proposes one action or a final answer. A script makes decisions reproducible. A live adapter lets the model choose after seeing each result.
-- The [action environment](src/tools.rs) routes allowed operations to a [local workspace](src/computer.rs) or an [SSH worker](src/ssh.rs). The [package experiment](src/limbs.rs) adds a controller-owned Git repository.
+- The [action environment](src/tools.rs) routes allowed operations to a [local workspace](src/computer.rs) or an [SSH worker](src/ssh.rs). [Package retention](src/limbs.rs) adds a controller-owned Git repository and Cargo execution to the same loop.
 - [History](src/store.rs) records what happened. [Context](src/context.rs) selects what the next model request sees. The first demo keeps both in memory.
 
 ## Verify the offline path
@@ -59,11 +59,11 @@ cargo run --locked -- eval
 cargo run --locked -- limbs
 ```
 
-The ten evaluation cases check controller behavior with scripts. The package exercise separately compiles the trusted [reconciliation fixture](fixtures/reconcile), tests it, publishes it and checks a new input in a fresh directory. [Lab 3](sessions/03-state-and-context.md) shows how to keep the repository and inspect its evidence.
+The ten evaluation cases check controller behavior with scripts. [The general limb tests](tests/limbs_test.rs) exercise three new domains, library composition, frozen permissions and failure cases through the ordinary controller. The package exercise separately compiles the trusted [reconciliation fixture](fixtures/reconcile), tests it, publishes it and checks a new input in a fresh directory. [Lab 3](sessions/03-state-and-context.md) shows how to keep the repository and inspect its evidence.
 
 ## Optional live sessions
 
-Live requests can cost money and send task text and workspace observations to the provider. Set `OPENROUTER_API_KEY` in your shell or a private `.env` in the working directory. `--model` overrides `OPENROUTER_MODEL` and the adapter default. The ordinary CLI has a step budget and no dollar cap.
+Live requests can cost money and send task text and workspace observations to the provider. Set `OPENROUTER_API_KEY` in your shell or a private `.env` in the working directory. The process environment takes precedence. If the shell exports a stale key, `env -u OPENROUTER_API_KEY cargo run --locked -- ...` uses the project’s `.env` key for that invocation. `--model` overrides `OPENROUTER_MODEL` and the adapter default. The ordinary CLI has a step budget and no dollar cap.
 
 ```sh
 cargo run --locked -- demo 1 --live
@@ -73,4 +73,22 @@ cargo run --locked -- run "Write result.txt containing 42 and read it back" --wo
 
 `run` grants local file reads, searches, writes, edits and optional planning. Choose a disposable directory containing only data you intend to share and modify. With no workspace argument the temporary files disappear at exit. The CLI prints the separate retained journal path. Treat journals as sensitive. `--delegate` also permits task-scoped children.
 
-A local Cargo build has your OS permissions. Only run trusted packages locally, including via `invoke` or `reuse`. Generated code requires a separately isolated computer. See [worker setup, optional pilots and historical results](redesign.md) before trying SSH, `morph` or remote reuse.
+### Ordinary sessions with retained packages
+
+Build the worker image from the current checkout, start a disposable isolated SSH worker (see [worker setup](redesign.md)), and choose any computational task. The harness grants temporary Rust execution and, with `--morph`, optional persistent publication.
+
+```sh
+study=$(mktemp -d)
+cargo run --locked -- run "Your computational objective" \
+  --ssh mini-harness-worker --limbs "$study/limbs" --generated-code --morph --max-steps 24
+rev=$(git --git-dir="$study/limbs" rev-parse HEAD)
+# Replace the disposable worker, then start with a related objective.
+cargo run --locked -- run "Your next computational objective" \
+  --ssh mini-harness-worker --limbs "$study/limbs" --revision "$rev"
+```
+
+The agent can inspect the pinned source tree with `limb_file`, copy it into a new workspace directory with `limb_checkout`, and select an executable by Cargo manifest, package and binary with `limb_run`. With temporary-code authority, `cargo` can build, test and execute packages in the workspace. Publication takes a complete source tree selected by the agent, tests its Cargo workspaces, resolves lockfiles, and advances the Git ref under a lease. Include the inherited packages you intend to retain in that tree. Package tests are development evidence; independent acceptance checks remain a separate concern.
+
+Omit `--morph` to freeze the pin. Add `--generated-code` when temporary computation is allowed. Delegation remains available through `--delegate`, with the existing isolated child workspaces and scoped artifacts. Dependencies must resolve offline on the selected computer. Source snapshots are limited to one MiB and 4,096 regular files, excluding Git internals and build-cache directories marked with `CACHEDIR.TAG`. Symlinks and special files are rejected. The build cache and binaries are disposable.
+
+A local Cargo build has your OS permissions. Use local `invoke` and `reuse` only with trusted packages. The historical `morph` and `reuse` commands remain reconciliation lesson examples using the same controller. See [worker setup and historical results](redesign.md).

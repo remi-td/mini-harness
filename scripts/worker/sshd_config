@@ -15,5 +15,5 @@ X11Forwarding no
 PermitTunnel no
 PermitTTY no
 PermitUserEnvironment no
-SetEnv MINI_HARNESS_WORKSPACE=/workspace MINI_HARNESS_RUN_GENERATED=1 CARGO_HOME=/workspace/.cargo-home RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin
+SetEnv MINI_HARNESS_WORKSPACE=/workspace MINI_HARNESS_RUN_GENERATED=1 CARGO_HOME=/home/agent/.cargo RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin
 ForceCommand /usr/local/bin/mini-harness worker

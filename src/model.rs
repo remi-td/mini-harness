@@ -364,7 +364,7 @@ impl Model for OpenRouterModel {
             .send_bytes(&bytes)
             .map_err(|e| match e {
                 ureq::Error::Status(401, _) => {
-                    ModelError::Configuration("OpenRouter authentication rejected (401)".into())
+                    ModelError::Configuration("OpenRouter authentication rejected (401). Check OPENROUTER_API_KEY; the process environment takes precedence over .env.".into())
                 }
                 other => ModelError::Http(other.to_string()),
             })?;

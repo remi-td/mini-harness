@@ -90,7 +90,7 @@ git --git-dir="$repo" show "$rev:README.md"
 cargo run --locked -- invoke "$repo" "$rev" 30,10
 ```
 
-A **limb** is a reusable Cargo package with its interface, tests and dependencies. The [demonstration](../src/limbs.rs) retains six files. Inspect the [root manifest](../fixtures/reconcile/Cargo.toml) to see how `reconcile` imports `arithmetic` by path. Git stores the source. Cargo reconstructs the executable.
+A **limb** is a reusable Cargo package with its interface, tests and dependencies. The [demonstration](../src/limb_example.rs) retains a small source tree. The [general mechanism](../src/limbs.rs) retains ordinary packages, including libraries, tests, documentation and data. Cargo discovers the dependencies and executable targets from the manifests. Inspect the [root manifest](../fixtures/reconcile/Cargo.toml) to see how `reconcile` imports `arithmetic` by path. Git stores the source and lockfiles. Cargo reconstructs the executable. A fresh session can discover package documentation and select a manifest without access to earlier conversations. The execution record includes the pinned revision, resolved dependencies and the hash of the artifact actually executed.
 
 Find `source_revision`, `dependencies`, `lock_sha256`, `binary_sha256` and `stdout` in the invocation record. Expect `-20`. The revision identifies source and the binary digest identifies this build. A fresh build can have a different digest. No previous model transcript is needed by `invoke`.
 

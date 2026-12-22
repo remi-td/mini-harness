@@ -30,19 +30,55 @@ impl SshComputer {
 
     pub(crate) fn validate_candidate(
         &self,
-        revision: &str,
+        path: &str,
+        request: &crate::limbs::CargoRequest,
         expected: &[(&str, &str)],
+        timeout: Duration,
+        cancel: &AtomicBool,
     ) -> Result<Value, ComputerError> {
-        self.call(json!({"op":"validate_limb","revision":revision,"expected":expected}))
+        self.call_controlled(
+            json!({"op":"validate_limb","path":path,"request":request,"expected":expected}),
+            timeout,
+            cancel,
+        )
     }
 
     pub(crate) fn run_revision(
         &self,
         revision: &str,
-        args: &[String],
-        hashes: &[String],
+        files: &crate::limbs::Snapshot,
+        request: &crate::limbs::CargoRequest,
+        timeout: Duration,
+        cancel: &AtomicBool,
     ) -> Result<Value, ComputerError> {
-        self.call(json!({"op":"run_limb","revision":revision,"args":args,"hashes":hashes}))
+        self.call_controlled(
+            json!({"op":"run_limb","revision":revision,"files":files,"request":request}),
+            timeout,
+            cancel,
+        )
+    }
+
+    pub(crate) fn cargo(
+        &self,
+        path: &str,
+        operation: &str,
+        request: &crate::limbs::CargoRequest,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Value, ComputerError> {
+        self.call_controlled(
+            json!({"op":"cargo","path":path,"operation":operation,"request":request}),
+            timeout,
+            cancel,
+        )
+    }
+
+    pub(crate) fn checkout(
+        &self,
+        path: &str,
+        files: &crate::limbs::Snapshot,
+    ) -> Result<(), ComputerError> {
+        self.call(json!({"op":"checkout","path":path,"files":files}))
     }
 
     fn call<T: serde::de::DeserializeOwned>(&self, request: Value) -> Result<T, ComputerError> {
@@ -74,7 +110,7 @@ impl SshComputer {
                 &self.host,
                 "mini-harness worker",
             ]),
-            64 * 1024,
+            8 * 1024 * 1024,
             timeout.min(Duration::from_secs(75)),
             cancel,
             Some(&bytes),
@@ -147,8 +183,11 @@ pub fn worker() -> Result<(), String> {
         .map_err(|_| "worker requires an assigned workspace")?;
     let computer = LocalComputer::new(root).map_err(|e| e.to_string())?;
     let mut input = Vec::new();
-    std::io::stdin().take(1024 * 1024 + 1).read_to_end(&mut input).map_err(|e| e.to_string())?;
-    if input.len() > 1024 * 1024 {
+    std::io::stdin()
+        .take(8 * 1024 * 1024 + 1)
+        .read_to_end(&mut input)
+        .map_err(|e| e.to_string())?;
+    if input.len() > 8 * 1024 * 1024 {
         return Err("request too large".into());
     }
     let request: Value = serde_json::from_slice(&input).map_err(|e| e.to_string())?;
@@ -159,7 +198,7 @@ pub fn worker() -> Result<(), String> {
         let encode =
             |r: Result<String, ComputerError>| r.map(|s| json!(s)).map_err(|e| e.to_string());
         let op = arg("op")?;
-        if matches!(op, "run" | "test" | "validate_limb" | "run_limb")
+        if matches!(op, "run" | "test" | "validate_limb" | "run_limb" | "cargo")
             && std::env::var("MINI_HARNESS_RUN_GENERATED").as_deref() != Ok("1")
         {
             return Err("worker package execution permission denied".into());
@@ -177,20 +216,46 @@ pub fn worker() -> Result<(), String> {
                 .map_err(|e| e.to_string()),
             "search" => encode(computer.search_text(arg("query")?, request["path"].as_str())),
             "edit" => encode(computer.edit_file(arg("path")?, arg("target")?, arg("replacement")?)),
-            "validate_limb" | "run_limb" => {
-                let revision = arg("revision")?;
-                if arg("op")? == "validate_limb" {
-                    let expected: Vec<(String, String)> =
-                        serde_json::from_value(request["expected"].clone())
-                            .map_err(|e| e.to_string())?;
-                    crate::limbs::validate_remote(computer.root(), revision, &expected)
-                } else {
-                    let args: Vec<String> = serde_json::from_value(request["args"].clone())
+            "validate_limb" => {
+                let expected: Vec<(String, String)> =
+                    serde_json::from_value(request["expected"].clone())
                         .map_err(|e| e.to_string())?;
-                    let hashes: Vec<String> = serde_json::from_value(request["hashes"].clone())
-                        .map_err(|e| e.to_string())?;
-                    crate::limbs::execute_remote_revision(computer.root(), revision, &args, &hashes)
-                }
+                let selection = serde_json::from_value(request["request"].clone())
+                    .map_err(|e| e.to_string())?;
+                crate::limbs::validate_remote(
+                    computer.root(),
+                    arg("path")?,
+                    &selection,
+                    &expected,
+                    timeout,
+                )
+            }
+            "run_limb" => {
+                let files =
+                    serde_json::from_value(request["files"].clone()).map_err(|e| e.to_string())?;
+                let selection = serde_json::from_value(request["request"].clone())
+                    .map_err(|e| e.to_string())?;
+                crate::limbs::execute_remote_revision(files, arg("revision")?, &selection, timeout)
+            }
+            "cargo" => {
+                let root = computer.safe_resolve(arg("path")?).map_err(|e| e.to_string())?;
+                let selection = serde_json::from_value(request["request"].clone())
+                    .map_err(|e| e.to_string())?;
+                crate::limbs::execute_package(
+                    &root,
+                    None,
+                    &selection,
+                    arg("operation")?,
+                    timeout,
+                    &AtomicBool::new(false),
+                )
+            }
+            "checkout" => {
+                let root = computer.safe_resolve(arg("path")?).map_err(|e| e.to_string())?;
+                let files =
+                    serde_json::from_value(request["files"].clone()).map_err(|e| e.to_string())?;
+                crate::limbs::checkout_files(&root, &files)?;
+                Ok(Value::Null)
             }
             "run" => {
                 let arguments: Vec<String> =
