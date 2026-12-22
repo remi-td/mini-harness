@@ -96,7 +96,11 @@ pub fn demo_at(durable: &Path) -> Result<(), String> {
             )
         })
         .collect();
-    decisions.push(Decision::tool_call("publish", "publish", json!({})));
+    decisions.push(Decision::tool_call(
+        "publish",
+        "publish",
+        json!({"confirm_workspace_root":true}),
+    ));
     decisions.push(Decision::final_answer("Candidate retained"));
     let mut model = FakeModel::from_decisions(decisions);
     let revision = develop(&durable, &store, &policy, &local, None, &mut model, 10)?;

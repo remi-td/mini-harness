@@ -235,7 +235,14 @@ pub fn worker() -> Result<(), String> {
                     serde_json::from_value(request["files"].clone()).map_err(|e| e.to_string())?;
                 let selection = serde_json::from_value(request["request"].clone())
                     .map_err(|e| e.to_string())?;
-                crate::limbs::execute_remote_revision(files, arg("revision")?, &selection, timeout)
+                crate::limbs::execute_revision(
+                    computer.root(),
+                    &files,
+                    arg("revision")?,
+                    &selection,
+                    timeout,
+                    &AtomicBool::new(false),
+                )
             }
             "cargo" => {
                 let root = computer.safe_resolve(arg("path")?).map_err(|e| e.to_string())?;
@@ -243,6 +250,7 @@ pub fn worker() -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 crate::limbs::execute_package(
                     &root,
+                    computer.root(),
                     None,
                     &selection,
                     arg("operation")?,

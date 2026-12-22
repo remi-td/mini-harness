@@ -98,6 +98,9 @@ enum Commands {
         /// Execute on an isolated worker instead of trusted local execution.
         #[arg(long)]
         ssh: Option<String>,
+        /// Existing local working directory for relative input and output paths.
+        #[arg(long, conflicts_with = "ssh")]
+        workspace: Option<PathBuf>,
         #[arg(allow_hyphen_values = true, num_args = 0..)]
         input: Vec<String>,
     },
@@ -159,15 +162,17 @@ fn main() -> Result<()> {
             Some(path) => limbs::demo_at(&path)?,
             None => limbs::demo()?,
         },
-        Invoke { repository, revision, manifest, package, bin, ssh, input } => {
+        Invoke { repository, revision, manifest, package, bin, ssh, workspace, input } => {
             let worker = ssh.map(SshComputer::new).transpose()?;
             let store = limbs::LimbStore::open(&repository)?;
             let request = limbs::CargoRequest { manifest, package, bin, args: input };
+            let scratch = tempdir()?;
             println!(
                 "{}",
-                store.invoke(
+                store.invoke_in_workspace(
                     &revision,
                     &request,
+                    workspace.as_deref().unwrap_or(scratch.path()),
                     worker.as_ref(),
                     std::time::Duration::from_secs(60),
                     &std::sync::atomic::AtomicBool::new(false)

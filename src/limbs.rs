@@ -220,6 +220,7 @@ fn cargo(
 /// the actual artifact path. A separate target directory keeps builds out of retention.
 pub(crate) fn execute_package(
     root: &Path,
+    workdir: &Path,
     revision: Option<&str>,
     request: &CargoRequest,
     operation: &str,
@@ -227,6 +228,7 @@ pub(crate) fn execute_package(
     cancel: &AtomicBool,
 ) -> Result<Value, String> {
     let root = root.canonicalize().map_err(io_error)?;
+    let workdir = workdir.canonicalize().map_err(io_error)?;
     let manifest = root.join(relative(&request.manifest)?);
     if !manifest.is_file() {
         return Err("Cargo manifest missing".into());
@@ -240,7 +242,9 @@ pub(crate) fn execute_package(
     if revision.is_some() {
         metadata_args.push("--locked");
     }
+    let started = Instant::now();
     let raw = cargo(&root, target.path(), &metadata_args, deadline, cancel)?;
+    let resolution_ms = started.elapsed().as_millis();
     let graph: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let packages = graph["packages"].as_array().ok_or("missing packages")?;
     let workspace = Path::new(graph["workspace_root"].as_str().ok_or("missing workspace root")?);
@@ -313,9 +317,12 @@ pub(crate) fn execute_package(
     let mut evidence = json!({"source_revision":revision, "source_digests":hashes,
         "lock_sha256":digest(&lock)?, "lock_path":lock_name, "executable_sources":executable_sources(&sources), "dependencies":graph, "manifest":request.manifest,
         "package":request.package, "bin":request.bin, "os":std::env::consts::OS,"arch":std::env::consts::ARCH});
+    evidence["resolution_ms"] = json!(resolution_ms);
     if operation == "run" {
         command.push("--message-format=json");
+        let started = Instant::now();
         let output = cargo(&root, target.path(), &command, deadline, cancel)?;
+        evidence["build_ms"] = json!(started.elapsed().as_millis());
         let binaries: Vec<_> = output
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -357,7 +364,7 @@ pub(crate) fn execute_package(
         }
         let started = Instant::now();
         let result = execute(
-            Command::new(binary).current_dir(&root).env_clear().args(&request.args),
+            Command::new(binary).current_dir(&workdir).env_clear().args(&request.args),
             4096,
             deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(10)),
             cancel,
@@ -375,10 +382,15 @@ pub(crate) fn execute_package(
         evidence["stdout"] = json!(result.stdout);
         evidence["stderr"] = json!(result.stderr);
         evidence["duration_ms"] = json!(started.elapsed().as_millis());
+        evidence["working_directory"] = json!(workdir);
     } else {
         evidence["stdout"] = json!(cargo(&root, target.path(), &command, deadline, cancel)?);
     }
-    if snapshot(&root)? != sources {
+    // A development run may write ordinary working files, including in the
+    // candidate directory if it is the workspace. Its proof identifies the
+    // source at compilation time. Retained source lives outside the workspace
+    // and must still match its pinned tree after execution.
+    if (revision.is_some() || operation != "run") && snapshot(&root)? != sources {
         return Err("source changed during execution".into());
     }
     evidence["exit_code"] = json!(0);
@@ -417,6 +429,7 @@ fn validate(
         let tests = CargoRequest { manifest, ..Default::default() };
         let evidence = execute_package(
             root,
+            root,
             None,
             &tests,
             "test",
@@ -439,6 +452,7 @@ fn validate(
         let mut run = request.clone();
         run.args = vec![input.to_string()];
         let evidence = execute_package(
+            root,
             root,
             None,
             &run,
@@ -474,15 +488,17 @@ pub(crate) fn validate_remote(
     Ok(json!({"sources":files, "source_digests":source_digests(&files)}))
 }
 
-pub(crate) fn execute_remote_revision(
-    files: Snapshot,
+pub(crate) fn execute_revision(
+    workdir: &Path,
+    files: &Snapshot,
     revision: &str,
     request: &CargoRequest,
     timeout: Duration,
+    cancel: &AtomicBool,
 ) -> Result<Value, String> {
     let stage = tempfile::tempdir().map_err(io_error)?;
-    materialize(stage.path(), &files)?;
-    execute_package(stage.path(), Some(revision), request, "run", timeout, &AtomicBool::new(false))
+    materialize(stage.path(), files)?;
+    execute_package(stage.path(), workdir, Some(revision), request, "run", timeout, cancel)
 }
 
 /// A controller-owned bare Git repository. The model never gets its path.
@@ -534,6 +550,23 @@ impl LimbStore {
         timeout: Duration,
         cancel: &AtomicBool,
     ) -> Result<String, String> {
+        // Trusted callers explicitly supply their entire replacement tree.
+        self.publish_candidate_with_removals(
+            policy, candidate, request, expected, timeout, cancel, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_candidate_with_removals(
+        &self,
+        policy: &LimbPolicy,
+        candidate: &Path,
+        request: &CargoRequest,
+        expected: &[(&str, &str)],
+        timeout: Duration,
+        cancel: &AtomicBool,
+        allow_removals: bool,
+    ) -> Result<String, String> {
         let deadline = Instant::now() + timeout;
         self.check_publication(policy)?;
         let stage = tempfile::tempdir().map_err(io_error)?;
@@ -548,7 +581,7 @@ impl LimbStore {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline {
             return Err("publication cancelled".into());
         }
-        self.retain(policy, files)
+        self.retain(policy, files, allow_removals)
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_remote(
@@ -560,6 +593,7 @@ impl LimbStore {
         expected: &[(&str, &str)],
         timeout: Duration,
         cancel: &AtomicBool,
+        allow_removals: bool,
     ) -> Result<String, String> {
         let deadline = Instant::now() + timeout;
         self.check_publication(policy)?;
@@ -574,7 +608,7 @@ impl LimbStore {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline {
             return Err("publication cancelled or deadline elapsed".into());
         }
-        self.retain(policy, files)
+        self.retain(policy, files, allow_removals)
     }
     fn check_publication(&self, policy: &LimbPolicy) -> Result<(), String> {
         if !policy.morph {
@@ -588,8 +622,26 @@ impl LimbStore {
         }
         Ok(())
     }
-    fn retain(&self, policy: &LimbPolicy, files: Snapshot) -> Result<String, String> {
+    fn retain(
+        &self,
+        policy: &LimbPolicy,
+        files: Snapshot,
+        allow_removals: bool,
+    ) -> Result<String, String> {
         self.check_publication(policy)?;
+        if !allow_removals {
+            let missing: Vec<_> = self
+                .files(&policy.revision)?
+                .into_keys()
+                .filter(|path| {
+                    Path::new(path).file_name().is_some_and(|name| name == "Cargo.toml")
+                        && !files.contains_key(path)
+                })
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!("Publication omits inherited manifests: {}. Include them or set allow_removals=true for an intentional replacement.", missing.join(", ")));
+            }
+        }
         let source = tempfile::tempdir().map_err(io_error)?;
         materialize(source.path(), &files)?;
         // Keep the Git index and configuration separate from candidate-controlled
@@ -661,14 +713,35 @@ impl LimbStore {
         timeout: Duration,
         cancel: &AtomicBool,
     ) -> Result<Value, String> {
+        let workspace = tempfile::tempdir().map_err(io_error)?;
+        self.invoke_in_workspace(revision, request, workspace.path(), remote, timeout, cancel)
+    }
+
+    /// Run a pinned executable with the session workspace as its working directory.
+    /// A remote computer supplies its own assigned workspace.
+    pub fn invoke_in_workspace(
+        &self,
+        revision: &str,
+        request: &CargoRequest,
+        workspace: &Path,
+        remote: Option<&SshComputer>,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Value, String> {
         let files = self.files(revision)?;
-        let stage = tempfile::tempdir().map_err(io_error)?;
-        materialize(stage.path(), &files)?;
         let proof = match remote {
             Some(worker) => worker
                 .run_revision(revision, &files, request, timeout, cancel)
                 .map_err(|e| e.to_string())?,
-            None => execute_package(stage.path(), Some(revision), request, "run", timeout, cancel)?,
+            None => {
+                let workspace = workspace.canonicalize().map_err(io_error)?;
+                if self.root.starts_with(&workspace) || workspace.starts_with(&self.root) {
+                    return Err(
+                        "workspace and durable capability repository must be separate".into()
+                    );
+                }
+                execute_revision(&workspace, &files, revision, request, timeout, cancel)?
+            }
         };
         let hashes = source_digests(&files);
         let lock_path = proof["lock_path"].as_str().ok_or("missing lockfile evidence")?;
@@ -802,7 +875,7 @@ impl LimbSession<'_> {
             );
         }
         if caps.contains(&RunRetained) {
-            add("limb_run","Build and run an executable from the pinned retained source tree. Choose Cargo manifest, package and binary as needed.",RunRetained,selector.clone(),&[]);
+            add("limb_run","Build an executable from the pinned retained source tree and run it in the session workspace. Relative input/output paths refer to the workspace root. Choose Cargo manifest, package and binary as needed.",RunRetained,selector.clone(),&[]);
         }
         if caps.contains(&WriteFile) && caps.contains(&ReadFile) {
             add("limb_checkout","Copy the pinned source tree into a new workspace directory for temporary use or development.",WriteFile,json!({"path":{"type":"string"}}),&["path"]);
@@ -811,10 +884,10 @@ impl LimbSession<'_> {
             let mut props = selector.clone();
             props["path"] = json!({"type":"string"});
             props["operation"] = json!({"type":"string","enum":["build","test","run"]});
-            add("cargo","Build, test or run a Cargo package in a workspace directory. The lockfile is resolved offline and written if needed.",RunGeneratedCode,props.clone(),&["operation"]);
+            add("cargo","Build or test Cargo source at path, or run its executable with the session workspace root as its working directory. Relative input/output arguments refer to the workspace root. The lockfile is resolved offline and written if needed.",RunGeneratedCode,props.clone(),&["operation"]);
             if self.policy.morph && caps.contains(&Publish) {
-                add("publish","Test and retain the complete source tree at path as the next Git revision. Include inherited packages you want to keep. All Cargo workspaces discovered in the source tree are tested.",Publish,
-                    json!({"path":{"type":"string"},"manifest":{"type":"string"}}),&[]);
+                add("publish","Test and retain the complete source tree at a workspace-relative path as the next Git revision, replacing the previous tree. Every ordinary file under path (including data) is retained. Use a dedicated source directory away from inputs and outputs. Publishing the workspace root requires confirm_workspace_root=true. Omitted inherited Cargo manifests require allow_removals=true. All Cargo workspaces in the tree are tested.",Publish,
+                    json!({"path":{"type":"string"},"manifest":{"type":"string"},"confirm_workspace_root":{"type":"boolean"},"allow_removals":{"type":"boolean"}}),&[]);
             }
         }
         tools
@@ -841,6 +914,10 @@ impl LimbSession<'_> {
             let object = value.as_object_mut().ok_or("expected object")?;
             object.remove("path");
             object.remove("operation");
+            if name == "publish" {
+                object.remove("confirm_workspace_root");
+                object.remove("allow_removals");
+            }
             serde_json::from_value(value).map_err(|e| e.to_string())
         };
         let local_path = || {
@@ -881,10 +958,23 @@ impl LimbSession<'_> {
                 }
                 Ok(format!("Checked out {} to {path}", self.policy.revision))
             }
-            "limb_run" => Ok(self
-                .store
-                .invoke(&self.policy.revision, &selection()?, self.execution, timeout, cancel)?
-                .to_string()),
+            "limb_run" => {
+                let request = selection()?;
+                let proof = if self.remote.is_some() && self.execution.is_none() {
+                    // The historical lesson may use a separate trusted local executor.
+                    self.store.invoke(&self.policy.revision, &request, None, timeout, cancel)?
+                } else {
+                    self.store.invoke_in_workspace(
+                        &self.policy.revision,
+                        &request,
+                        computer.root(),
+                        self.execution,
+                        timeout,
+                        cancel,
+                    )?
+                };
+                Ok(proof.to_string())
+            }
             "cargo" => {
                 let operation = args["operation"].as_str().ok_or("missing operation")?;
                 let request = selection()?;
@@ -892,13 +982,32 @@ impl LimbSession<'_> {
                     Some(worker) => worker
                         .cargo(path, operation, &request, timeout, cancel)
                         .map_err(|e| e.to_string())?,
-                    None => {
-                        execute_package(&local_path()?, None, &request, operation, timeout, cancel)?
-                    }
+                    None => execute_package(
+                        &local_path()?,
+                        computer.root(),
+                        None,
+                        &request,
+                        operation,
+                        timeout,
+                        cancel,
+                    )?,
                 };
                 Ok(evidence.to_string())
             }
             "publish" => {
+                let flag = |name| match args.get(name) {
+                    None => Ok(false),
+                    Some(value) => {
+                        value.as_bool().ok_or_else(|| format!("{name} must be a boolean"))
+                    }
+                };
+                let confirm_workspace_root = flag("confirm_workspace_root")?;
+                let allow_removals = flag("allow_removals")?;
+                if relative(path)?.components().all(|part| part == Component::CurDir)
+                    && !confirm_workspace_root
+                {
+                    return Err("Publishing the entire workspace includes its task inputs and outputs. Select a dedicated source directory or explicitly set confirm_workspace_root=true.".into());
+                }
                 let request = selection()?;
                 let revision = match self.remote {
                     Some(worker) => self.store.publish_remote(
@@ -909,14 +1018,16 @@ impl LimbSession<'_> {
                         self.checks,
                         timeout,
                         cancel,
+                        allow_removals,
                     )?,
-                    None => self.store.publish_candidate(
+                    None => self.store.publish_candidate_with_removals(
                         &self.policy,
                         &local_path()?,
                         &request,
                         self.checks,
                         timeout,
                         cancel,
+                        allow_removals,
                     )?,
                 };
                 self.policy.revision = revision.clone();

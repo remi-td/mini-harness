@@ -58,6 +58,8 @@ fn main() {{
     assert!(status.lines().any(|line| line.starts_with("NoNewPrivs:") && line.split_whitespace().nth(1)==Some("1")));
     assert!(std::env::var("OPENROUTER_API_KEY").is_err());
     assert!(std::fs::read_to_string({sentinel:?}).is_err());
+    assert!(std::fs::metadata({repository:?}).is_err());
+    assert!(std::fs::write({repo_probe:?}, "escape").is_err());
     assert!(std::fs::write("/etc/mini-harness-probe", "escape").is_err());
     assert!(std::fs::metadata("/var/run/docker.sock").is_err());
     assert!(std::net::TcpStream::connect_timeout(&"1.1.1.1:443".parse().unwrap(),std::time::Duration::from_secs(2)).is_err());
@@ -65,12 +67,16 @@ fn main() {{
     println!("isolation probe passed; uid={{uid}}; os={{}}",std::env::consts::OS);
 }}
 "#,
-        sentinel = sentinel.to_str().unwrap()
+        sentinel = sentinel.to_str().unwrap(),
+        repository = repository.to_str().unwrap(),
+        repo_probe = repository.join("worker-probe").to_str().unwrap(),
     );
     remote.write_file("src/main.rs", &probe).unwrap();
     let output = remote.run_package(&[]).unwrap();
     assert_eq!(output.exit_code, 0, "{}", output.stderr);
     assert!(output.stdout.contains("isolation probe passed"));
+    assert!(!repository.join("worker-probe").exists());
+    assert_eq!(store.revision().unwrap(), revision);
     println!("{}", output.stdout.trim());
     assert!(remote.read_file("escape", None, None).is_err());
     assert!(remote.read_file("../etc/passwd", None, None).is_err());
