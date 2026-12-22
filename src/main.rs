@@ -1,5 +1,5 @@
 //! Run the four cumulative checkpoints against one small configuration file.
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use mini_harness::computer::{Computer, LocalComputer};
 use mini_harness::context::ContextConfig;
 use mini_harness::controller::{run, run_with_verification};
@@ -24,6 +24,13 @@ use tempfile::tempdir;
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ContextStrategy {
+    Fixed,
+    Accumulated,
+    Managed,
 }
 
 /// Available CLI operations.
@@ -73,9 +80,34 @@ enum Commands {
         /// Permit recursive child sessions with scoped file workspaces.
         #[arg(long)]
         delegate: bool,
-        /// Maximum allowed loop turns
-        #[arg(long, default_value_t = 8)]
+        /// Emergency maximum inference requests across the session tree.
+        #[arg(long, default_value_t = 256)]
         max_steps: usize,
+        /// Optional emergency failure-count safeguard.
+        #[arg(long)]
+        max_failures: Option<usize>,
+        /// Authorised execution time in seconds.
+        #[arg(long, default_value_t = 120)]
+        seconds: u64,
+        /// Optional shared token allocation (conservative request reservations).
+        #[arg(long)]
+        max_tokens: Option<u64>,
+        /// Optional shared monetary allocation in USD.
+        #[arg(long)]
+        max_cost: Option<f64>,
+        /// Conservative operator-estimated per-request charge in USD.
+        #[arg(long, default_value_t = 0.025)]
+        reserve_cost: f64,
+        /// Conservative context allowance including requested output.
+        #[arg(long)]
+        context_tokens: Option<u64>,
+        #[arg(long, value_enum, default_value = "managed")]
+        context: ContextStrategy,
+        /// Independently verify a workspace file against an operator-owned reference.
+        #[arg(long, requires = "expected_from")]
+        expect_file: Option<String>,
+        #[arg(long, requires = "expect_file")]
+        expected_from: Option<PathBuf>,
 
         /// OpenRouter model ID (defaults to OPENROUTER_MODEL env var or ~deepseek/deepseek-flash-latest)
         #[arg(long)]
@@ -212,6 +244,15 @@ fn main() -> Result<()> {
             workspace,
             ssh,
             max_steps,
+            max_failures,
+            seconds,
+            max_tokens,
+            max_cost,
+            reserve_cost,
+            context_tokens,
+            context,
+            expect_file,
+            expected_from,
             model,
             run_tests,
             generated_code,
@@ -244,6 +285,37 @@ fn main() -> Result<()> {
             let audit = tempdir()?.keep().join("audit.jsonl");
             println!("Workspace {:?}\nJournal {:?}", computer.root(), audit);
             let mut session = Session::new("live", task, max_steps);
+            if let Some(max_failures) = max_failures {
+                session.budget.max_tool_failures = max_failures;
+            }
+            session.deadline_ms = Some(
+                (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis()
+                    as u64)
+                    .saturating_add(seconds.saturating_mul(1000)),
+            );
+            session.resource_limits = mini_harness::resources::ResourceLimits {
+                max_tokens,
+                max_cost_usd: max_cost,
+                reserve_usd: reserve_cost,
+                context_tokens,
+            };
+            let context = ContextConfig {
+                max_recent_turns: match context {
+                    ContextStrategy::Fixed => 3,
+                    ContextStrategy::Accumulated => 0,
+                    ContextStrategy::Managed => usize::MAX,
+                },
+            };
+            if let (Some(path), Some(reference)) = (expect_file, expected_from) {
+                let reference = reference.canonicalize()?;
+                if remote.is_none() && reference.starts_with(computer.root()) {
+                    return Err("reference must be outside the agent workspace".into());
+                }
+                let expected =
+                    std::fs::read_to_string(reference)?.lines().collect::<Vec<_>>().join("\n");
+                session.acceptance_criteria = AcceptanceCriteria::FileEquals { path, expected };
+                session.acceptance_gate = false;
+            }
             let mut store = JsonlStore::new(audit)?;
             if let Some(repository) = repository {
                 let retained = if morph && !repository.exists() {
@@ -265,14 +337,22 @@ fn main() -> Result<()> {
                     &mut session,
                     &mut model,
                     &ToolRegistry::new(),
-                    &ContextConfig::default(),
+                    &context,
                     &mut store,
                     computer,
                     &caps,
                     &mut anatomy,
                 );
             } else {
-                workspace_run(&mut session, &mut model, computer, &caps, &mut store);
+                run_with_verification(
+                    &mut session,
+                    &mut model,
+                    &ToolRegistry::new(),
+                    &context,
+                    &mut store,
+                    computer,
+                    &caps,
+                );
             }
             trace(&session)?;
         }
@@ -317,9 +397,21 @@ fn trace(s: &Session) -> Result<()> {
             println!("   {obs}");
         }
     }
-    println!("{:?} in {} turns", s.status, s.turns.len());
-    if s.status != RunStatus::Completed {
-        return Err("session did not complete".into());
+    println!("{:?} in {} turns; verification: {:?}", s.status, s.turns.len(), s.verification);
+    println!("Shared resource usage: {}", serde_json::to_string(&s.resources)?);
+    println!("Termination: {}", s.termination_reason.as_deref().unwrap_or("unknown"));
+    match s.verification {
+        mini_harness::types::Verification::Passed => {}
+        mini_harness::types::Verification::Failed(_) => {
+            return Err("independent verification failed".into())
+        }
+        mini_harness::types::Verification::NotChecked
+            if s.status != RunStatus::Completed
+                || matches!(s.acceptance_criteria, AcceptanceCriteria::FileEquals { .. }) =>
+        {
+            return Err("session did not complete or verification unavailable".into())
+        }
+        _ => {}
     }
     Ok(())
 }

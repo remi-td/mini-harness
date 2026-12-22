@@ -6,7 +6,7 @@ use crate::{
     model::Model,
     store::JsonlStore,
     tools::{Capability, ToolRegistry},
-    types::{AcceptanceCriteria, RunStatus, Session},
+    types::{AcceptanceCriteria, Session},
 };
 use serde_json::{json, Value};
 use std::{
@@ -29,11 +29,12 @@ pub(crate) struct Children {
     children: HashMap<String, Child>,
     root: PathBuf,
     depth: usize,
+    context: ContextConfig,
 }
 
 impl Children {
-    pub fn new(root: PathBuf, depth: usize) -> Self {
-        Self { children: HashMap::new(), root, depth }
+    pub fn new(root: PathBuf, depth: usize, context: &ContextConfig) -> Self {
+        Self { children: HashMap::new(), root, depth, context: context.clone() }
     }
 
     pub fn has_pending(&self) -> bool {
@@ -82,6 +83,7 @@ impl Children {
             if requested_caps.as_ref().is_some_and(|requested| !requested.is_subset(caps)) {
                 return Err("child capability escalation denied".into());
             }
+            let context = self.context.clone();
             let mut child_model = model.child(&task).map_err(|e| e.to_string())?;
             let id = format!("child-{}", self.children.len() + 1);
             let dir = self.root.join(&id);
@@ -105,6 +107,7 @@ impl Children {
             let mut child_session = Session::new(format!("{}/{}", session.id, id), task, steps)
                 .with_acceptance(AcceptanceCriteria::FileContains { path: path.clone(), expected });
             child_session.deadline_ms = session.deadline_ms;
+            child_session.resource_limits = session.resource_limits.clone();
             child_session.budget.max_tool_failures =
                 session.budget.max_tool_failures.saturating_sub(session.budget.failure_count);
             let mut child_caps = requested_caps.unwrap_or_else(|| caps.clone());
@@ -127,21 +130,24 @@ impl Children {
                         &mut child_session,
                         child_model.as_mut(),
                         &ToolRegistry::new(),
-                        &ContextConfig::default(),
+                        &context,
                         &mut store,
                         &computer,
                         &child_caps,
                     );
-                    let artifact = if status == RunStatus::Completed {
-                        Some(computer.artifact(&path)?)
+                    let (artifact, artifact_error) = if child_session.verification == crate::types::Verification::Passed {
+                        match computer.artifact(&path) {
+                            Ok(content) => (Some(content), None),
+                            Err(error) => (None, Some(error)),
+                        }
                     } else {
-                        None
+                        (None, None)
                     };
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     let used = child_session.budget.current_step
                         + steps.saturating_sub(child_session.budget.max_steps);
                     Ok(json!({
-                        "status":status,"artifact":artifact,"steps":used,
+                        "status":status,"verification":child_session.verification,"artifact":artifact,"artifact_error":artifact_error,"steps":used,
                         "start_ms":start_ms,"end_ms":start_ms+elapsed_ms,"elapsed_ms":elapsed_ms
                     }))
                 })
@@ -168,10 +174,40 @@ impl Children {
         let result = worker.join().map_err(|_| "child panicked")??;
         let used = result["steps"].as_u64().unwrap_or(child.reserved as u64) as usize;
         session.budget.max_steps += child.reserved.saturating_sub(used);
-        if name == "join" && result["status"] != "Completed" {
+        if name == "join" && (result["verification"] != "Passed" || !result["artifact"].is_string())
+        {
             return Err(result.to_string());
         }
         Ok(result)
+    }
+
+    /// Stop outstanding descendants and reconcile unused request reservations.
+    /// A panicked or otherwise unobservable worker retains its reservation.
+    pub fn finish(&mut self, session: &mut Session) -> Vec<Value> {
+        for child in self.children.values() {
+            if child.worker.is_some() {
+                child.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        let mut outcomes = Vec::new();
+        for (id, child) in &mut self.children {
+            if let Some(worker) = child.worker.take() {
+                match worker.join() {
+                    Ok(Ok(result)) => {
+                        let used =
+                            result["steps"].as_u64().unwrap_or(child.reserved as u64) as usize;
+                        session.budget.max_steps += child.reserved.saturating_sub(used);
+                        outcomes.push(json!({"id":id,"status":result["status"],"verification":result["verification"],"steps":used}));
+                    }
+                    Ok(Err(error)) => {
+                        outcomes.push(json!({"id":id,"error":error,"reserved":child.reserved}))
+                    }
+                    Err(_) => outcomes
+                        .push(json!({"id":id,"error":"child panicked","reserved":child.reserved})),
+                }
+            }
+        }
+        outcomes
     }
 }
 
@@ -182,7 +218,11 @@ impl Drop for Children {
         }
         for child in self.children.values_mut() {
             if let Some(worker) = child.worker.take() {
-                let _ = worker.join();
+                match worker.join() {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => eprintln!("Child cleanup failed: {error}"),
+                    Err(_) => eprintln!("Child panicked during cleanup"),
+                }
             }
         }
     }

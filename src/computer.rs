@@ -101,6 +101,58 @@ pub trait Computer {
     /// Recursively search text inside files within the workspace or a subpath.
     fn search_text(&self, query: &str, subpath: Option<&str>) -> Result<String, ComputerError>;
 
+    fn list_files_controlled(
+        &self,
+        path: &str,
+        timeout: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, ComputerError> {
+        check_control(timeout, cancel)?;
+        self.list_files(path)
+    }
+    fn read_file_controlled(
+        &self,
+        path: &str,
+        start: Option<usize>,
+        end: Option<usize>,
+        timeout: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, ComputerError> {
+        check_control(timeout, cancel)?;
+        self.read_file(path, start, end)
+    }
+    fn search_text_controlled(
+        &self,
+        query: &str,
+        path: Option<&str>,
+        timeout: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, ComputerError> {
+        check_control(timeout, cancel)?;
+        self.search_text(query, path)
+    }
+    fn write_file_controlled(
+        &self,
+        path: &str,
+        content: &str,
+        timeout: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), ComputerError> {
+        check_control(timeout, cancel)?;
+        self.write_file(path, content)
+    }
+    fn edit_file_controlled(
+        &self,
+        path: &str,
+        target: &str,
+        replacement: &str,
+        timeout: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, ComputerError> {
+        check_control(timeout, cancel)?;
+        self.edit_file(path, target, replacement)
+    }
+
     /// Execute the project's test suite via an allowlisted test runner (`cargo test`).
     fn run_tests(&self, target: Option<&str>) -> Result<CommandOutput, ComputerError>;
     fn run_tests_controlled(
@@ -143,6 +195,18 @@ pub trait Computer {
     fn root(&self) -> &Path;
 }
 
+fn check_control(
+    timeout: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), ComputerError> {
+    if timeout.is_zero() || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(ComputerError::Io(
+            "operation cancelled or deadline elapsed before dispatch".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// A local filesystem and subprocess implementation of [`Computer`].
 ///
 /// Routes file operations through a canonical root. Cargo executes with the
@@ -151,6 +215,7 @@ pub struct LocalComputer {
     root: PathBuf,
     max_output_bytes: usize,
     max_output_lines: usize,
+    full_file_reads: bool,
 }
 
 impl LocalComputer {
@@ -159,16 +224,16 @@ impl LocalComputer {
     pub(crate) fn artifact(&self, path: &str) -> Result<String, String> {
         let file = self.safe_resolve(path).map_err(|e| e.to_string())?;
         let text = read_bounded_file(&file).map_err(|e| e.to_string())?;
-        if self.bound_output(&text).1 {
-            return Err("artifact too large".into());
-        }
         Ok(text)
     }
 
     /// Create a new `LocalComputer` anchored at `root` with standard default quotas
-    /// (4096 bytes, 100 lines max output per command).
+    /// (4096 bytes, 100 lines for listings, search and command output;
+    /// file reads retain up to one MiB for history retrieval).
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
-        Self::with_limits(root, 4096, 100)
+        let mut computer = Self::with_limits(root, 4096, 100)?;
+        computer.full_file_reads = true;
+        Ok(computer)
     }
 
     /// Create a new `LocalComputer` with custom output quota limits.
@@ -180,7 +245,12 @@ impl LocalComputer {
         let root = root.into();
         fs::create_dir_all(&root)?;
         let canonical_root = root.canonicalize()?;
-        Ok(Self { root: canonical_root, max_output_bytes: max_bytes, max_output_lines: max_lines })
+        Ok(Self {
+            root: canonical_root,
+            max_output_bytes: max_bytes,
+            max_output_lines: max_lines,
+            full_file_reads: false,
+        })
     }
 
     /// Resolves and validates that a given path is strictly inside the workspace root.
@@ -214,7 +284,7 @@ impl LocalComputer {
         Ok(result)
     }
 
-    /// Bound string to max lines and max bytes to prevent context window blowout.
+    /// Bound discovery and process output to the configured collection quotas.
     ///
     /// Respects UTF-8 character boundaries when truncating byte slices so we never
     /// split a multibyte character.
@@ -266,7 +336,8 @@ impl Computer for LocalComputer {
         let count = end_line.unwrap_or(usize::MAX).saturating_sub(start);
 
         let selected = content.lines().skip(start).take(count).collect::<Vec<_>>().join("\n");
-        let (bounded, _) = self.bound_output(&selected);
+        let (bounded, _) =
+            if self.full_file_reads { (selected, false) } else { self.bound_output(&selected) };
         Ok(bounded)
     }
 
@@ -445,7 +516,7 @@ impl Computer for ControlledComputer<'_> {
         self.inner.root()
     }
     fn list_files(&self, p: &str) -> Result<String, ComputerError> {
-        self.inner.list_files(p)
+        self.inner.list_files_controlled(p, self.timeout, self.cancel)
     }
     fn read_file(
         &self,
@@ -453,10 +524,10 @@ impl Computer for ControlledComputer<'_> {
         s: Option<usize>,
         e: Option<usize>,
     ) -> Result<String, ComputerError> {
-        self.inner.read_file(p, s, e)
+        self.inner.read_file_controlled(p, s, e, self.timeout, self.cancel)
     }
     fn search_text(&self, q: &str, p: Option<&str>) -> Result<String, ComputerError> {
-        self.inner.search_text(q, p)
+        self.inner.search_text_controlled(q, p, self.timeout, self.cancel)
     }
     fn run_tests(&self, t: Option<&str>) -> Result<CommandOutput, ComputerError> {
         self.inner.run_tests_controlled(t, self.timeout, self.cancel)
@@ -465,9 +536,9 @@ impl Computer for ControlledComputer<'_> {
         self.inner.run_package_controlled(args, self.timeout, self.cancel)
     }
     fn write_file(&self, p: &str, c: &str) -> Result<(), ComputerError> {
-        self.inner.write_file(p, c)
+        self.inner.write_file_controlled(p, c, self.timeout, self.cancel)
     }
     fn edit_file(&self, p: &str, t: &str, r: &str) -> Result<String, ComputerError> {
-        self.inner.edit_file(p, t, r)
+        self.inner.edit_file_controlled(p, t, r, self.timeout, self.cancel)
     }
 }

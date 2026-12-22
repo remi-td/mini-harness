@@ -16,6 +16,7 @@ pub enum ModelError {
     Http(String),
     /// Missing environment variable or misconfigured provider (e.g. absent API key).
     Configuration(String),
+    ContextLimit(String),
 }
 
 impl std::fmt::Display for ModelError {
@@ -24,6 +25,7 @@ impl std::fmt::Display for ModelError {
             ModelError::MalformedOutput(msg) => write!(f, "Malformed model output: {msg}"),
             ModelError::ExhaustedOutputs => write!(f, "No more outputs scripted in FakeModel"),
             ModelError::Http(msg) => write!(f, "HTTP error: {msg}"),
+            ModelError::ContextLimit(msg) => write!(f, "Provider context limit: {msg}"),
             ModelError::Configuration(msg) => write!(f, "Configuration error: {msg}"),
         }
     }
@@ -40,10 +42,18 @@ pub struct Message {
     pub tool_calls: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_details: Option<Value>,
 }
 impl Message {
     pub fn text(role: &str, content: impl Into<String>) -> Self {
-        Self { role: role.into(), content: content.into(), tool_calls: None, tool_call_id: None }
+        Self {
+            role: role.into(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_details: None,
+        }
     }
 }
 
@@ -51,6 +61,8 @@ impl Message {
 pub struct Usage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub reasoning_details: Option<Value>,
     pub cost_usd: Option<f64>,
     pub generation_id: Option<String>,
     pub provider: Option<String>,
@@ -62,6 +74,12 @@ pub struct Completion {
 }
 
 pub trait Model: Send {
+    fn configure_resources(&mut self, _limits: &crate::resources::ResourceLimits) {}
+    /// Conservative request size estimate (serialized bytes plus output allowance).
+    fn request_tokens(&self, messages: &[Message], tools: &[ToolSpec]) -> u64 {
+        serde_json::to_vec(&(messages, tools)).map_or(u64::MAX, |v| v.len() as u64 + 4096 + 1024)
+    }
+
     fn identity(&self) -> String;
     fn complete(
         &mut self,
@@ -193,7 +211,14 @@ impl Model for FakeModel {
         std::thread::sleep(self.delay.min(timeout));
         Ok(Completion {
             decision: self.outputs.pop_front().ok_or(ModelError::ExhaustedOutputs)?,
-            usage: Usage::default(),
+            usage: Usage {
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                cached_tokens: Some(0),
+                cost_usd: Some(0.0),
+                provider: Some("scripted".into()),
+                ..Default::default()
+            },
         })
     }
 }
@@ -205,7 +230,7 @@ pub struct OpenRouterModel {
     api_key: String,
     model: String,
     agent: ureq::Agent,
-    reasoning: std::collections::HashMap<String, Value>,
+    resource_limits: crate::resources::ResourceLimits,
 }
 
 impl OpenRouterModel {
@@ -218,7 +243,7 @@ impl OpenRouterModel {
             api_key: api_key.into(),
             model: model.into(),
             agent: ureq::AgentBuilder::new().redirects(0).build(),
-            reasoning: std::collections::HashMap::new(),
+            resource_limits: Default::default(),
         }
     }
 
@@ -293,6 +318,9 @@ fn pilot_ledger(path: &std::path::Path, event: Value, reserve: bool) -> Result<(
 }
 
 impl Model for OpenRouterModel {
+    fn configure_resources(&mut self, limits: &crate::resources::ResourceLimits) {
+        self.resource_limits = limits.clone();
+    }
     fn identity(&self) -> String {
         format!("openrouter:{}", self.model)
     }
@@ -313,21 +341,27 @@ impl Model for OpenRouterModel {
             "usage": {"include":true}
         });
 
-        if let Some(messages) = payload["messages"].as_array_mut() {
-            for message in messages {
-                if let Some(id) = message["tool_calls"][0]["id"].as_str() {
-                    if let Some(details) = self.reasoning.get(id) {
-                        message["reasoning_details"] = details.clone();
-                    }
-                }
-            }
-        }
         if !tools.is_empty() {
             payload["tools"] = json!(tools.iter().map(|tool| json!({
                 "type":"function",
                 "function":{"name":tool.name,"description":tool.description,"parameters":tool.input_schema}
             })).collect::<Vec<_>>());
             payload["parallel_tool_calls"] = json!(false);
+        }
+        if self.resource_limits.max_cost_usd.is_some() {
+            // Reuse the pilot's provider price control. Allocate the reservation
+            // against the configured context allowance and maximum completion.
+            let reserve = self.resource_limits.reserve_usd;
+            let prompt = reserve * 0.75 * 1_000_000.0
+                / self
+                    .resource_limits
+                    .context_tokens
+                    .unwrap_or_else(|| self.request_tokens(messages, tools))
+                    .max(1) as f64;
+            let completion = reserve * 0.25 * 1_000_000.0 / 4096.0;
+            payload["provider"] = json!({"allow_fallbacks":false,
+                "max_price":{"prompt":prompt,"completion":completion,"request":0},
+                "require_parameters":true});
         }
         let ledger = std::env::var_os("MINI_HARNESS_PILOT_LEDGER").map(std::path::PathBuf::from);
         if ledger.is_some() {
@@ -338,13 +372,17 @@ impl Model for OpenRouterModel {
                 ));
             }
             payload["max_tokens"] = json!(2048);
-            payload["provider"] = json!({"allow_fallbacks":false,"max_price":{"prompt":0.2,"completion":0.6,"request":0},"require_parameters":true});
+            // Preserve the stricter ordinary allocation if both ceilings apply.
+            let prompt =
+                payload["provider"]["max_price"]["prompt"].as_f64().unwrap_or(0.2).min(0.2);
+            let completion =
+                payload["provider"]["max_price"]["completion"].as_f64().unwrap_or(0.6).min(0.6);
+            payload["provider"] = json!({"allow_fallbacks":false,"max_price":{"prompt":prompt,"completion":completion,"request":0},"require_parameters":true});
         }
         let bytes =
             serde_json::to_vec(&payload).map_err(|e| ModelError::Configuration(e.to_string()))?;
-        let limit = if ledger.is_some() { 32 } else { 128 };
-        if bytes.len() > limit * 1024 {
-            return Err(ModelError::Configuration(format!("Request exceeds {limit} KiB")));
+        if ledger.is_some() && bytes.len() > 32 * 1024 {
+            return Err(ModelError::ContextLimit("legacy pilot request exceeds 32 KiB".into()));
         }
         if let Some(path) = &ledger {
             pilot_ledger(
@@ -365,6 +403,13 @@ impl Model for OpenRouterModel {
             .map_err(|e| match e {
                 ureq::Error::Status(401, _) => {
                     ModelError::Configuration("OpenRouter authentication rejected (401). Check OPENROUTER_API_KEY; the process environment takes precedence over .env.".into())
+                }
+                ureq::Error::Status(code @ (400 | 413), response) => {
+                    let mut detail = String::new();
+                    let _ = std::io::Read::read_to_string(&mut response.into_reader().take(16384), &mut detail);
+                    if code == 413 || detail.to_lowercase().contains("context") || detail.to_lowercase().contains("too many tokens") {
+                        ModelError::ContextLimit(detail)
+                    } else { ModelError::Configuration(detail) }
                 }
                 other => ModelError::Http(other.to_string()),
             })?;
@@ -389,19 +434,18 @@ impl Model for OpenRouterModel {
                 false,
             )?;
         }
-        if let Some(err) = body.get("error") {
-            return Err(ModelError::Http(format!("OpenRouter API error: {err}")));
-        }
-
         let message = &body["choices"][0]["message"];
-        let decision = if !message["tool_calls"].is_null() {
-            let call = decode_native_call(message);
-            if let (Ok(Decision::ToolCall { call_id, .. }), Some(details)) =
-                (&call, message.get("reasoning_details").filter(|v| v.is_array()))
-            {
-                self.reasoning.insert(call_id.clone(), details.clone());
+        let decision = if let Some(err) = body.get("error") {
+            let detail = err.to_string();
+            if detail.to_lowercase().contains("context") {
+                Err(ModelError::ContextLimit(detail))
+            } else {
+                Err(ModelError::Http(format!("OpenRouter API error: {detail}")))
             }
-            call
+        } else if body["choices"][0]["finish_reason"] == "length" {
+            Err(ModelError::MalformedOutput("Provider stopped at completion token limit".into()))
+        } else if !message["tool_calls"].is_null() {
+            decode_native_call(message)
         } else {
             match message["content"].as_str().map(str::trim) {
                 None | Some("") => {
@@ -418,6 +462,11 @@ impl Model for OpenRouterModel {
             usage: Usage {
                 input_tokens: body["usage"]["prompt_tokens"].as_u64(),
                 output_tokens: body["usage"]["completion_tokens"].as_u64(),
+                cached_tokens: body["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(),
+                reasoning_details: message
+                    .get("reasoning_details")
+                    .filter(|v| v.is_array())
+                    .cloned(),
                 cost_usd: body["usage"]["cost"].as_f64(),
                 generation_id: body["id"].as_str().map(str::to_owned),
                 provider: body["provider"].as_str().map(str::to_owned),

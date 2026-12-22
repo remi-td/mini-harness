@@ -70,12 +70,11 @@ impl Decision {
 pub enum RunStatus {
     /// The session loop is actively executing turns.
     Running,
-    /// The task finished successfully and passed all acceptance criteria.
+    /// The loop accepted a final proposal. Consult verification separately.
     Completed,
     /// An unrecoverable internal error occurred (e.g. invalid configuration or missing model).
     Failed,
-    /// The session halted because it exceeded its step budget or tool failure limit.
-    /// This prevents infinite loops and uncontrolled API spending.
+    /// A resource ceiling or explicitly authorised emergency limit stopped the loop.
     BudgetExhausted,
 }
 
@@ -96,9 +95,9 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// Creates a budget with default limits (3 allowable failures).
+    /// Creates a budget with an explicit request ceiling and no failure-count cutoff.
     pub fn new(max_steps: usize) -> Self {
-        Self::with_limits(max_steps, 3)
+        Self::with_limits(max_steps, usize::MAX)
     }
 
     /// Creates a budget with custom step and failure limits.
@@ -144,6 +143,7 @@ pub struct Turn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
+    Verification,
     /// Provider-reported token counts, nullable when unknown.
     Usage,
     /// A failed provider call or invalid response, never dispatched.
@@ -200,6 +200,8 @@ pub enum AcceptanceCriteria {
         /// Expected substring that must be present in the file content.
         expected: String,
     },
+    /// Exact textual equality (line-ending normalization follows File reads).
+    FileEquals { path: String, expected: String },
     /// All file checks must pass independently.
     FilesContain { files: Vec<(String, String)> },
     /// Task is only complete if the workspace test suite passes with exit code 0.
@@ -208,7 +210,7 @@ pub enum AcceptanceCriteria {
 
 impl AcceptanceCriteria {
     /// Objectively verifies whether the acceptance criteria are met against the given computer.
-    pub fn verify(&self, computer: &impl Computer) -> Result<(), String> {
+    pub fn verify(&self, computer: &(impl Computer + ?Sized)) -> Result<(), String> {
         match self {
             Self::None => Ok(()),
             Self::FileContains { path, expected } => match computer.read_file(path, None, None) {
@@ -218,6 +220,13 @@ impl AcceptanceCriteria {
                 )),
                 Err(e) => Err(format!("Acceptance criteria failed: {e}")),
             },
+            Self::FileEquals { path, expected } => {
+                match computer.read_file(path, None, None) {
+                    Ok(actual) if actual == *expected => Ok(()),
+                    Ok(_) => Err(format!("Acceptance criteria failed: file '{path}' differs from reference")),
+                    Err(error) => Err(format!("Acceptance criteria failed: {error}")),
+                }
+            }
             Self::FilesContain { files } => {
                 for (path, expected) in files {
                     Self::FileContains {path:path.clone(), expected:expected.clone()}.verify(computer)?;
@@ -242,6 +251,19 @@ impl AcceptanceCriteria {
 /// It contains everything required to build prompt contexts, enforce budgets, and resume execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
+    /// Optional interactive acceptance gate. The post-run check is independent.
+    #[serde(default = "default_acceptance_gate")]
+    pub acceptance_gate: bool,
+    #[serde(default)]
+    pub termination_reason: Option<String>,
+    #[serde(default)]
+    pub verification: Verification,
+    #[serde(default)]
+    pub context_summary: String,
+    #[serde(default)]
+    pub resource_limits: crate::resources::ResourceLimits,
+    #[serde(default)]
+    pub resources: crate::resources::ResourceUsage,
     /// Unique identifier for this session run.
     pub id: String,
     /// The user's original objective or prompt.
@@ -269,10 +291,20 @@ pub struct Session {
     pub model_id: Option<String>,
 }
 
+fn default_acceptance_gate() -> bool {
+    true
+}
+
 impl Session {
     /// Initializes a new session before the controller binds and journals its configuration.
     pub fn new(id: impl Into<String>, task: impl Into<String>, max_steps: usize) -> Self {
         Self {
+            acceptance_gate: true,
+            termination_reason: None,
+            verification: Verification::NotChecked,
+            context_summary: String::new(),
+            resource_limits: Default::default(),
+            resources: Default::default(),
             id: id.into(),
             task: task.into(),
             status: RunStatus::Running,
@@ -293,4 +325,19 @@ impl Session {
         self.acceptance_criteria = criteria;
         self
     }
+}
+
+impl Turn {
+    pub(crate) fn decision_text(&self) -> String {
+        serde_json::to_string(&self.decision).expect("serializable decision")
+    }
+}
+
+/// Outcome of an independent check, separate from the loop's termination.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Verification {
+    #[default]
+    NotChecked,
+    Passed,
+    Failed(String),
 }

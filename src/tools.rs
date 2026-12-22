@@ -128,8 +128,10 @@ impl ToolRegistry {
                     "status":{"type":"string","enum":["pending","running","verified","blocked","failed"]}
                 },"required":["id","title","status"]}}
             }),&["items"]),
-            spec("context","Select earlier steps alongside the latest result",Context,
-                json!({"steps":{"type":"array","items":number}}),&["steps"]),
+            spec("context","Manage working history. Select steps and optional summary, reset to all turns, list historical steps from a step number, or read a prior decision/observation by byte offset. Later turns accumulate.",Context,
+                json!({"op":{"type":"string","enum":["select","reset","list","read"]},
+                    "steps":{"type":"array","items":number},"summary":text,"from":number,"step":number,
+                    "field":{"type":"string","enum":["decision","observation"]},"offset":{"type":"integer","minimum":0}}),&[]),
             spec("spawn","Start a child. Give its exact relative artifact path and a literal expected substring.",
                 LaunchHarness,json!({"subtask":text,"max_steps":number,"path":text,"expected":text,
                     "inputs":{"type":"object","additionalProperties":text},

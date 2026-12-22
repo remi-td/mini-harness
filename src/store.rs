@@ -148,6 +148,26 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
     let mut unresolved = false;
     let mut delegated = false;
     for (i, event) in events.iter().enumerate().skip(1) {
+        if event.kind == Verification
+            && s.status != RunStatus::Running
+            && last != Verification
+            && event.id == i as u64 + 1
+        {
+            s.verification = serde_json::from_value(event.payload["outcome"].clone())?;
+            s.resources = serde_json::from_value(event.payload["resources"].clone())?;
+            if let Some(limit) = event.payload.get("max_steps") {
+                let limit: usize = serde_json::from_value(limit.clone())?;
+                if limit > initial_limit
+                    || limit < s.budget.max_steps
+                    || (!delegated && limit != initial_limit)
+                {
+                    return Err(corrupt("invalid terminal step refund"));
+                }
+                s.budget.max_steps = limit;
+            }
+            last = Verification;
+            continue;
+        }
         if event.id != i as u64 + 1
             || s.status != RunStatus::Running
             || (unresolved && event.kind != Status)
@@ -162,8 +182,18 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                 if p["step"] != s.budget.current_step {
                     return Err(corrupt("bad request charge"));
                 }
+                if let Some(resources) = p.get("resources") {
+                    s.resources = serde_json::from_value(resources.clone())?;
+                }
             }
-            Usage if last == ModelRequest => {}
+            Usage if last == ModelRequest => {
+                if let Some(resources) = p.get("resources") {
+                    s.resources = serde_json::from_value(resources.clone())?;
+                } else {
+                    let usage = serde_json::from_value(p.clone())?;
+                    s.resources.record_legacy(&usage, &s.resource_limits);
+                }
+            }
             ModelDecision if last == Usage => {
                 pending = Some(serde_json::from_value::<Decision>(p.clone())?);
             }
@@ -185,6 +215,7 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                 }
                 s.turns.push(Turn { step: s.budget.current_step, decision, observation: None });
                 s.status = RunStatus::Completed;
+                s.termination_reason = Some("final accepted".into());
             }
             ToolResult | Rejected | ModelError => {
                 let step = s.budget.current_step;
@@ -198,6 +229,9 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                     (ModelError, Usage | ModelRequest, None) => feedback(step),
                     _ => return Err(corrupt("outcome does not match pending decision")),
                 };
+                if last == ModelRequest {
+                    s.resources.record_legacy(&crate::model::Usage::default(), &s.resource_limits);
+                }
                 let observation = serde_json::from_value::<String>(p["observation"].clone())?;
                 unresolved = serde_json::from_value(p["unresolved"].clone())?;
                 let failed: bool = serde_json::from_value(p["is_error"].clone())?;
@@ -216,10 +250,17 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
                 }
                 s.plan = serde_json::from_value(p["plan"].clone())?;
                 s.context_steps = serde_json::from_value(p["context_steps"].clone())?;
+                if let Some(summary) = p.get("context_summary") {
+                    s.context_summary = serde_json::from_value(summary.clone())?;
+                }
                 s.turns.push(Turn { step, decision, observation: Some(observation) });
             }
             Status => {
+                if let Some(resources) = p.get("resources") {
+                    s.resources = serde_json::from_value(resources.clone())?;
+                }
                 s.status = serde_json::from_value(p["status"].clone())?;
+                s.termination_reason = p["reason"].as_str().map(str::to_owned);
                 if !matches!(s.status, RunStatus::Failed | RunStatus::BudgetExhausted) {
                     return Err(corrupt("only a verified final can complete"));
                 }
@@ -232,6 +273,7 @@ pub fn replay_session(events: &[Event]) -> Result<Session, StoreError> {
         && (delegated || unresolved || !matches!(last, Task | ToolResult | Rejected | ModelError))
     {
         s.status = RunStatus::Failed;
+        s.termination_reason = Some("interrupted or unresolved operation".into());
     }
     s.events = events.to_vec();
     Ok(s)

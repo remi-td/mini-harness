@@ -63,7 +63,7 @@ The ten evaluation cases check controller behavior with scripts. [The general li
 
 ## Optional live sessions
 
-Live requests can cost money and send task text and workspace observations to the provider. Set `OPENROUTER_API_KEY` in your shell or a private `.env` in the working directory. The process environment takes precedence. If the shell exports a stale key, `env -u OPENROUTER_API_KEY cargo run --locked -- ...` uses the project’s `.env` key for that invocation. `--model` overrides `OPENROUTER_MODEL` and the adapter default. The ordinary CLI has a step budget and no dollar cap.
+Live requests can cost money and send task text and workspace observations to the provider. Set `OPENROUTER_API_KEY` in your shell or a private `.env` in the working directory. The process environment takes precedence. If the shell exports a stale key, `env -u OPENROUTER_API_KEY cargo run --locked -- ...` uses the project’s `.env` key for that invocation. `--model` overrides `OPENROUTER_MODEL` and the adapter default. Ordinary sessions track provider-reported input, output, cached tokens and cost, with unknown reports and reservations shown separately. Use `--seconds`, `--max-tokens`, `--max-cost` and `--reserve-cost` to set authorised resources. The emergency request and failure safeguards are `--max-steps` and `--max-failures`. Monetary ceilings use conservative reservations and provider price controls. Delayed billing and provider tokenization prevent exact hard-spend guarantees.
 
 ```sh
 cargo run --locked -- demo 1 --live
@@ -72,6 +72,15 @@ cargo run --locked -- run "Write result.txt containing 42 and read it back" --wo
 ```
 
 `run` grants local file reads, searches, writes, edits and optional planning. Choose a disposable directory containing only data you intend to share and modify. With no workspace argument the temporary files disappear at exit. The CLI prints the separate retained journal path. Treat journals as sensitive. `--delegate` also permits task-scoped children.
+
+
+### Working context and outcomes
+
+The default `--context managed` starts with accumulated turns. The model may select historical steps, supply a summary, reset the view, list old turns or read a prior observation by byte offset. The fixed three-turn and accumulated-only experimental conditions are `--context fixed` and `--context accumulated`. The journal retains the request messages, decisions and observations regardless of the working view. Set `--context-tokens` for a conservative input-plus-output estimate based on an operator-known limit. Provider context rejection stops inference without silently dropping turns.
+
+A trusted reference outside the workspace can independently grade a result using `--expect-file report.csv --expected-from /path/to/expected.csv`. The comparison uses normalized text lines and keeps the reference out of inference messages. The journal and CLI report the termination reason and verification separately. A verified artifact yields a successful CLI exit even if the request allocation has expired. An incorrect artifact yields a failed exit even after a normal final. The lesson's interactive acceptance gate remains available through the Rust API.
+
+The controlled [context experiment](scripts/context-experiment.py) prepares equivalent held-out inputs and limits for all three strategies. Run it without `--live` to generate the plan. Paid runs require explicit authorization and a disposable worker.
 
 ### Ordinary sessions with retained packages
 

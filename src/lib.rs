@@ -21,6 +21,7 @@ pub mod limbs;
 pub mod model;
 pub mod plan;
 pub mod process;
+pub mod resources;
 pub mod ssh;
 pub mod store;
 pub mod tools;

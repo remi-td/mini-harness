@@ -2,15 +2,15 @@
 
 ## When a single thread of work is not enough
 
-A long task can outlast the model's immediate context, include independent subtasks, and appear finished while important work remains. For example, changing a service port may require finding the setting, editing it, and checking the resulting configuration. A model saying “done” is a claim, not evidence that the file changed. Without external checks, plausible prose can hide a failed action.
+A long task can outlast the model's immediate context, include independent subtasks, and appear finished while important work remains. For example, changing a service port may require finding the setting, editing it, and checking the resulting configuration. A model saying “done” is a claim. Independently checking the file establishes whether the requested change occurred, even if the session used its last allowed request making that change. Without external checks, plausible prose can hide a failed action.
 
-A plan is one possible coordination aid: it gives a compact place to record intended work and progress. Mandatory plans can waste requests or prematurely lock in a strategy; no plan can make long work harder to coordinate. Mini-Harness permits a model to update a checklist but does not require one or treat it as proof. Remaining steps, time and failure allowance matter independently of the checklist: if the remaining budget cannot plausibly cover validation, continuing may produce an unverified claim. The controller enforces actual limits; feasibility judgments remain a matter for the agent or operator.
+A plan is one possible coordination aid: it gives a compact place to record intended work and progress. Mandatory plans can waste requests or prematurely lock in a strategy; no plan can make long work harder to coordinate. Mini-Harness permits a model to update a checklist but does not require one or treat it as proof. Remaining authorised time, token and monetary allocations matter independently of the checklist: if the remaining budget cannot plausibly cover validation, continuing may produce an unverified claim. The controller enforces actual limits; feasibility judgments remain a matter for the agent or operator.
 
 Delegation addresses a different problem. A child session receives a subtask and its own context, so unrelated details need not crowd the parent's working view. Independent children can reason and act concurrently, potentially reducing elapsed time. But decomposition can be wrong, work can overlap, results need integration, and parallel calls consume shared resources. Separate workspaces prevent accidental file collisions; they do not automatically reconcile conflicting edits. A child result is evidence to inspect, not authority to change the parent's environment without checks.
 
 ## Functional contract for long work
 
-A delegation service takes a task, bounded resources, inherited authority and any selected input files; it returns a handle and later a status or result. A child must not obtain grants or a deadline beyond its parent. Reserved steps cannot simultaneously be spent by the parent; unused reservation is returned on join. The parent must explicitly integrate a checked artifact, and cancellation must propagate to descendants. Failure, missing results or ambiguous effects must be visible. Acceptance tests should check isolation, resource accounting, denial of escalation, cleanup and actual artifact contents. Recursive invocation is a design choice: using the same controller for parent and child avoids a separate reasoning machinery, but still requires coordination code.
+A delegation service takes a task, bounded resources, inherited authority and any selected input files; it returns a handle and later a status or result. A child must not obtain grants or a deadline beyond its parent. Reserved requests cannot simultaneously be spent by the parent; unused reservation is returned on join or successful cleanup. All children also share the root’s synchronized token and cost accounting, including outstanding inference. The parent must explicitly integrate a checked artifact, and cancellation must propagate to descendants. Failure, missing results or ambiguous effects must be visible. Acceptance tests should check isolation, resource accounting, denial of escalation, cleanup and actual artifact contents. Recursive invocation is a design choice: using the same controller for parent and child avoids a separate reasoning machinery, but still requires coordination code.
 
 An acceptance verifier takes a proposed final result and independently checks a configured condition against evidence. It accepts or rejects with feedback; a rejection leaves the task running within its limits. It is not an oracle: a substring check can pass an invalid configuration, and tests only cover their cases. The ordinary live `run` has no task-specific external acceptance rule, so completion there is not a general correctness guarantee. For stronger assurance choose checks appropriate to the task, such as parsing the actual configuration and testing the service.
 
@@ -33,7 +33,7 @@ cargo run --locked -- demo 4
 cargo test --locked --test session4_test
 ```
 
-The script updates its [plan](../src/plan.rs), says “Already done.” and receives a rejection. It edits exactly one `PORT=3000` and tries again. Find both final proposals in the trace. Only the second is accepted.
+The script updates its [plan](../src/plan.rs), says “Already done.” and receives a rejection. It edits exactly one `PORT=3000` and tries again. Find both final proposals in the trace. The interactive gate accepts the second. The journal also records the independent verification outcome. In an experiment using a post-run reference, the model may terminate normally with a failed verification.
 
 The plan still says `running`. That is intentional. A checklist helps the model coordinate work. The [acceptance criterion](../src/types.rs) independently reads the file and checks for `PORT=8080`. A substring check alone would also accept a comment containing that text. Design a stronger check for a configuration file with duplicate entries. Which input would make the existing test pass and your stronger test fail?
 
@@ -59,6 +59,7 @@ flowchart LR
 ```sh
 cargo run --locked -- eval
 cargo test --locked --test redesign_test parent_cancels_child_and_refunds_unused_reservation
+cargo test --locked --test milestone2_test shared_meter_accounts_for_parent_and_children_and_enforces_preflight
 ```
 
 Open the last case in [eval.rs](../src/eval.rs). Both children write `out`. Each has a separate directory, model, context and journal, so the writes do not collide. [Children](../src/delegation.rs) owns the thread handles. Follow the call back to `Control::workspace` in [controller.rs](../src/controller.rs).

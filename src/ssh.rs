@@ -77,8 +77,10 @@ impl SshComputer {
         &self,
         path: &str,
         files: &crate::limbs::Snapshot,
+        timeout: Duration,
+        cancel: &AtomicBool,
     ) -> Result<(), ComputerError> {
-        self.call(json!({"op":"checkout","path":path,"files":files}))
+        self.call_controlled(json!({"op":"checkout","path":path,"files":files}), timeout, cancel)
     }
 
     fn call<T: serde::de::DeserializeOwned>(&self, request: Value) -> Result<T, ComputerError> {
@@ -127,6 +129,60 @@ impl SshComputer {
 impl Computer for SshComputer {
     fn list_files(&self, path: &str) -> Result<String, ComputerError> {
         self.call(json!({"op":"list","path":path}))
+    }
+    fn list_files_controlled(
+        &self,
+        path: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String, ComputerError> {
+        self.call_controlled(json!({"op":"list","path":path}), timeout, cancel)
+    }
+    fn read_file_controlled(
+        &self,
+        path: &str,
+        start: Option<usize>,
+        end: Option<usize>,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String, ComputerError> {
+        self.call_controlled(
+            json!({"op":"read","path":path,"start":start,"end":end}),
+            timeout,
+            cancel,
+        )
+    }
+    fn search_text_controlled(
+        &self,
+        query: &str,
+        path: Option<&str>,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String, ComputerError> {
+        self.call_controlled(json!({"op":"search","query":query,"path":path}), timeout, cancel)
+    }
+    fn write_file_controlled(
+        &self,
+        path: &str,
+        content: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), ComputerError> {
+        self.call_controlled(json!({"op":"write","path":path,"content":content}), timeout, cancel)
+    }
+    fn edit_file_controlled(
+        &self,
+        path: &str,
+        target: &str,
+        replacement: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String, ComputerError> {
+        self.call_controlled(
+            json!({"op":"edit","path":path,"target":target,"replacement":replacement}),
+            timeout,
+            cancel,
+        )
     }
     fn run_package(&self, args: &[String]) -> Result<CommandOutput, ComputerError> {
         self.call(json!({"op":"run","args":args}))

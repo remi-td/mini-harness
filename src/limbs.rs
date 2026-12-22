@@ -840,8 +840,8 @@ impl LimbSession<'_> {
         self.execution.map(Computer::root)
     }
 
-    pub(crate) fn check_workspace(&self, computer: &dyn Computer) -> Result<(), String> {
-        self.store.files(&self.policy.revision)?;
+    pub(crate) fn check_workspace(&self, computer: &dyn Computer) -> Result<Value, String> {
+        let files = self.store.files(&self.policy.revision)?;
         if self.remote.is_some_and(|worker| worker.root() != computer.root()) {
             return Err("limb workspace must match its remote computer".into());
         }
@@ -851,7 +851,9 @@ impl LimbSession<'_> {
         {
             return Err("workspace and durable capability repository must be separate".into());
         }
-        Ok(())
+        Ok(
+            json!({"source_paths":files.len(),"cargo_manifests":files.keys().filter(|path| Path::new(path).file_name().is_some_and(|name| name == "Cargo.toml")).count()}),
+        )
     }
 
     pub(crate) fn tools(
@@ -953,7 +955,9 @@ impl LimbSession<'_> {
             "limb_checkout" => {
                 let files = self.store.files(&self.policy.revision)?;
                 match self.remote {
-                    Some(worker) => worker.checkout(path, &files).map_err(|e| e.to_string())?,
+                    Some(worker) => {
+                        worker.checkout(path, &files, timeout, cancel).map_err(|e| e.to_string())?
+                    }
                     None => checkout_files(&local_path()?, &files)?,
                 }
                 Ok(format!("Checked out {} to {path}", self.policy.revision))

@@ -202,8 +202,11 @@ fn develop(
             }
         },
     );
-    if status != RunStatus::Completed {
-        return Err(format!("development session {status:?}"));
+    if session.verification != crate::types::Verification::Passed {
+        return Err(format!(
+            "development session {status:?}; verification {:?}",
+            session.verification
+        ));
     }
     Ok(anatomy.policy.revision)
 }
@@ -300,16 +303,22 @@ pub fn reuse_on_computer(
                 .ok_or("No independent evidence for the requested input and discrepancy".into())
         },
     );
-    if status != RunStatus::Completed {
-        return Err(format!("frozen session {status:?}"));
+    if session.verification != crate::types::Verification::Passed {
+        return Err(format!("frozen session {status:?}; verification {:?}", session.verification));
     }
-    verify(&session).ok_or("no retained execution evidence".into())
+    let mut evidence = verify(&session).ok_or("no retained execution evidence")?;
+    evidence["session_status"] = json!(status);
+    evidence["verification"] = json!(session.verification);
+    Ok(evidence)
 }
 
 // Translate the historical scripted decisions at the lesson boundary. All
 // operations and authority checks run through the ordinary workspace controller.
 struct FixtureModel<'a>(&'a mut dyn Model);
 impl Model for FixtureModel<'_> {
+    fn configure_resources(&mut self, limits: &crate::resources::ResourceLimits) {
+        self.0.configure_resources(limits);
+    }
     fn identity(&self) -> String {
         self.0.identity()
     }

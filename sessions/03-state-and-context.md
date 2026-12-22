@@ -10,9 +10,9 @@ We therefore need to separate **operational history**, a record of what the cont
 
 A durable history accepts ordered task, request, decision, action and outcome records; it returns a reconstructable session or an explicit error. It must distinguish an intended effect from an observed result, reject inconsistent or incomplete records, and avoid re-executing effects during replay. If an effect may have occurred but its result is missing, automatic continuation must not guess. The journal cannot recreate files, provider-private state or processes, nor prove that an external system has not changed. Acceptance means a complete recorded prefix reconstructs the same session, while an ambiguous effect stops recovery.
 
-A context builder accepts the current task, constraints and selected history; it returns a bounded set of messages for the next request. It must preserve the governing task and limits and supply the latest relevant observation. It does not erase the durable journal or increase a budget. A fixed recent window is simple and predictable but may omit an old important fact. Model-selected observations can recover an older detail, but selection itself costs attention and may miss the right evidence. Summaries and retrieval are other possible strategies, each with information-loss and complexity trade-offs. Mini-Harness uses a recent window plus an earlier-action index and optional selection, not unrestricted memory.
+A context builder accepts the current task, constraints and selected history; it returns a bounded set of messages for the next request. It must preserve the governing task and limits and supply the latest relevant observation. It does not erase the durable journal or increase a budget. A fixed recent window is simple and predictable but may omit an old important fact. Model-selected observations can recover an older detail, but selection itself costs attention and may miss the right evidence. Summaries and retrieval are other possible strategies, each with information-loss and complexity trade-offs. Mini-Harness starts with accumulated turns. The model can select earlier turns, keep a working summary, restore accumulation or retrieve a historical observation. The runtime keeps the user objective and authority visible and preserves each native tool call with its result.
 
-The controller charges requests and tracks failures and deadlines independently of context: omitting a previous request from the model's view must not refund it. Token and cost information depends on the provider and can be unknown; a step limit is not a precise money limit.
+The controller charges requests and tracks deadlines independently of context. Omitting a previous turn cannot refund its consumption. Reported tokens and costs are measured where available. Unknown charges retain conservative reservations. Request counts and a configured time, token or monetary allocation constrain work independently of the model’s judgment.
 
 ## What survives what?
 
@@ -20,7 +20,7 @@ An **agent** here is the running model-and-harness system, not necessarily a per
 
 ## Experiment: what should remain visible?
 
-Use the same scripted history and budget with the default recent window and with an older step selected. Record which observations reach the next request and whether the journal changes. The test below verifies projection deterministically. To assess task performance, repeat with live models, the same tasks and limits, independently verified answers, and report omitted facts and costs. Better performance on a few examples would not prove that selection is universally superior. The replacement exercise separately tests source retention on fresh directories, not physical host portability.
+Use the same scripted history and budget with a fixed recent window, accumulated history and model-managed context. Record which observations reach the next request and whether the journal changes. The test below verifies projection deterministically. To assess task performance, repeat with live models, the same tasks and limits, independently verified answers, and report omitted facts and costs. Better performance on a few examples would not prove that selection is universally superior. The replacement exercise separately tests source retention on fresh directories, not physical host portability.
 
 **How can a session outlive its immediate context and a capability outlive its computer?** In 85 minutes you will reconstruct a session without repeating its actions, then rebuild a program from a retained revision.
 
@@ -31,7 +31,7 @@ cargo run --locked -- demo 3
 cargo test --locked --test session3_test
 ```
 
-The scripted model searches for `PORT`, selects step 1 with `context` and proposes a final. Expect `Replayed 15 events. Session matches.` Three turns produced fifteen events. Count the facts below to explain why.
+The scripted model searches for `PORT`, selects step 1 with `context` and proposes a final. Expect `Replayed 16 events. Session matches.` Three turns produced sixteen events. Count the facts below to explain why.
 
 ```mermaid
 flowchart LR
@@ -49,16 +49,17 @@ flowchart LR
 
 ## Reconstruct the run · 25 minutes
 
-The first record binds the task, identity, model, authority, acceptance conditions, deadline and budget. Each successful action adds five records. The accepted answer adds four.
+The first record binds the task, identity, model, authority, acceptance conditions, deadline and budget. Each successful action adds five records. The accepted answer adds four. Workspace sessions also record an independent verification outcome.
 
 ```text
 task
 model_request → usage → model_decision → tool_call → tool_result
 model_request → usage → model_decision → tool_call → tool_result
 model_request → usage → model_decision → final
+verification
 ```
 
-Read [`Driver::drive`](../src/controller.rs) beside [`replay_session`](../src/store.rs). The controller charges before asking. It records an intent before dispatch. The result can be a denial. Only `final` marks accepted completion. Replay pairs records and reconstructs turns without touching the model or workspace.
+Read [`Driver::drive`](../src/controller.rs) beside [`replay_session`](../src/store.rs). The controller charges before asking. It records an intent before dispatch. The result can be a denial. The `final` record marks an accepted proposal. Independent verification records what was established about the artifact, even after resource exhaustion. Replay pairs records and reconstructs turns without contacting the model or workspace.
 
 In [`test_interrupted_session_resumption`](../tests/session3_test.rs), follow the prefix through the first result. The test reopens that history with the same fixture contract and consumes one more decision. Changing the budget causes refusal. Now stop just after `tool_call`. A write might already have happened. The [pending-effect test](../tests/redesign_test.rs) checks that recovery fails closed. Inspect external evidence before authorizing a new session.
 
@@ -66,13 +67,13 @@ Resume is a Rust API exercise. Preserve the workspace, replay a complete version
 
 ## Choose a view · 15 minutes
 
-[`build_messages`](../src/context.rs) regenerates authority, task, budget and acceptance on each request. By default the latest three turns are shown in detail, with a short index of earlier actions. A `context` request can select up to two earlier steps alongside the latest result. This choice persists until replaced and leaves the journal untouched.
+[`build_messages`](../src/context.rs) regenerates authority, task, budget and acceptance on each request. By default accumulated turns remain visible. A `context` request can select any earlier steps and attach a working summary. Later turns accumulate until the next selection. A historical read can retrieve a discarded observation by step and byte offset. Large observations have a visible preview and the complete collected text in the journal. Configured context allowances and provider limits still apply.
 
 ```sh
-cargo test --locked --test redesign_test context_selection_keeps_latest_observation_without_rewriting_history
+cargo test --locked --test milestone2_test three_strategies_preserve_history_and_compare_the_same_early_evidence
 ```
 
-Change the selected step in a scratch copy. Check which observation disappears and which always stays. The tool changes visibility. It cannot grant an extra turn.
+Change the selected step in a scratch copy. Check which observation disappears and whether retrieving it rewrites earlier events. Inspect a synced request intent followed by a usage record. Which resource values are actual measurements, and which are reservations?
 
 ## Replace the workspace · 35 minutes
 
